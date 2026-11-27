@@ -1,5 +1,4 @@
 const std = @import("std");
-const launcher = @import("launcher.zig");
 const net_util = @import("net_util.zig");
 const script = @import("script.zig");
 
@@ -25,9 +24,10 @@ pub const BrowserConfig = struct {
 
 pub const ReaperConfig = struct {
     enabled: bool = true,
-    interval_seconds: u32 = 60,
+    interval_seconds: u32 = 30,
     keep_minimum_tabs: usize = 1,
     blank_tab_grace_seconds: u32 = 30,
+    orphan_tab_grace_seconds: u32 = 60,
 };
 
 pub const WatchdogConfig = struct {
@@ -37,7 +37,7 @@ pub const WatchdogConfig = struct {
     max_consecutive_failures: u32 = 3,
     cooldown_seconds: u32 = 60,
     lazy: bool = true, // If true, browsers are not spawned until requested by a client
-    idle_timeout_seconds: u32 = 0, // 0 = disabled; if > 0, auto-culls idle browsers
+    idle_timeout_seconds: u32 = 300, // 0 = disabled; default 300s auto-cull for idle managed browsers
 };
 
 pub const Config = struct {
@@ -51,12 +51,19 @@ pub const Config = struct {
     reaper: ReaperConfig = .{},
     watchdog: WatchdogConfig = .{},
     is_allocated: bool = false,
+    alloc_strings: bool = false,
 
     pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
+        if (self.alloc_strings) {
+            allocator.free(self.bind_address);
+            allocator.free(self.lan_ip);
+            allocator.free(self.script_path);
+        }
         if (self.browsers.len > 0) {
             if (self.is_allocated) {
                 for (self.browsers) |*b| {
                     allocator.free(b.name);
+                    if (self.alloc_strings) allocator.free(b.target_host);
                     allocator.free(b.executable);
                     allocator.free(b.user_data_dir);
                     for (b.extra_args) |arg| {
@@ -69,6 +76,12 @@ pub const Config = struct {
             self.browsers = &.{};
         }
         if (self.domain_rules.len > 0) {
+            if (self.alloc_strings) {
+                for (self.domain_rules) |r| {
+                    allocator.free(r.domain);
+                    allocator.free(r.browser);
+                }
+            }
             allocator.free(self.domain_rules);
             self.domain_rules = &.{};
         }
@@ -112,7 +125,21 @@ pub fn finalizeTopology(
         }
 
         if (discovered.len > 0) {
-            cfg.deinit(allocator);
+            // Preserve only browsers array replacement while respecting top-level strings
+            if (cfg.browsers.len > 0) {
+                if (cfg.is_allocated) {
+                    for (cfg.browsers) |*b| {
+                        allocator.free(b.name);
+                        if (cfg.alloc_strings) allocator.free(b.target_host);
+                        allocator.free(b.executable);
+                        allocator.free(b.user_data_dir);
+                        for (b.extra_args) |arg| allocator.free(arg);
+                        allocator.free(b.extra_args);
+                    }
+                }
+                allocator.free(cfg.browsers);
+                cfg.browsers = &.{};
+            }
 
             var new_browsers = try allocator.alloc(BrowserConfig, discovered.len);
             for (discovered, 0..) |d, i| {
@@ -122,29 +149,30 @@ pub fn finalizeTopology(
                     current_port = target_port + 1;
                 }
 
-                var flags_copy = try allocator.alloc([]const u8, d.flags.len);
-                for (d.flags, 0..) |fl, fl_idx| {
-                    flags_copy[fl_idx] = try allocator.dupe(u8, fl);
+                var owned_args = try allocator.alloc([]const u8, d.flags.len);
+                for (d.flags, 0..) |f, fi| {
+                    owned_args[fi] = try allocator.dupe(u8, f);
                 }
 
                 new_browsers[i] = .{
                     .name = try allocator.dupe(u8, d.name),
                     .target_port = target_port,
                     .listen_port = target_port,
-                    .target_host = "127.0.0.1",
+                    .target_host = if (cfg.alloc_strings) try allocator.dupe(u8, "127.0.0.1") else "127.0.0.1",
                     .executable = try allocator.dupe(u8, d.executable),
                     .user_data_dir = try allocator.dupe(u8, d.user_data_dir),
-                    .extra_args = flags_copy,
+                    .extra_args = owned_args,
                     .enabled = d.enabled,
                 };
             }
+
             cfg.browsers = new_browsers;
             cfg.is_allocated = true;
             return;
         }
     }
 
-    // Fallback: If no script engine, allocate ports sequentially for configured browsers
+    // Fallback: allocate missing target_port/listen_port for static configs without JS results
     for (cfg.browsers) |*b| {
         if (b.target_port == 0) {
             b.target_port = net_util.findNextAvailablePort(bind_ip, current_port, 100) orelse current_port;
@@ -173,13 +201,78 @@ pub fn loadConfig(allocator: std.mem.Allocator, path: []const u8) !Config {
         std.log.warn("Failed to parse config file '{s}' ({any}), falling back to auto-discovery.", .{ path, err });
         return try getDefaultConfig(allocator);
     };
+    defer parsed.deinit();
 
-    const cfg = parsed.value;
-    for (cfg.browsers) |*b| {
-        if (b.listen_port == 0) {
-            b.listen_port = b.target_port;
+    const src_cfg = parsed.value;
+    var out = Config{
+        .bind_address = try allocator.dupe(u8, src_cfg.bind_address),
+        .lan_ip = try allocator.dupe(u8, src_cfg.lan_ip),
+        .base_port = src_cfg.base_port,
+        .status_port = src_cfg.status_port,
+        .script_path = try allocator.dupe(u8, src_cfg.script_path),
+        .reaper = src_cfg.reaper,
+        .watchdog = src_cfg.watchdog,
+        .is_allocated = true,
+        .alloc_strings = true,
+    };
+    errdefer out.deinit(allocator);
+
+    var owned_browsers = try allocator.alloc(BrowserConfig, src_cfg.browsers.len);
+    var built_b: usize = 0;
+    errdefer {
+        for (owned_browsers[0..built_b]) |*ob| {
+            allocator.free(ob.name);
+            allocator.free(ob.target_host);
+            allocator.free(ob.executable);
+            allocator.free(ob.user_data_dir);
+            for (ob.extra_args) |a| allocator.free(a);
+            allocator.free(ob.extra_args);
         }
+        allocator.free(owned_browsers);
     }
 
-    return cfg;
+    for (src_cfg.browsers, 0..) |b, i| {
+        var args_copy = try allocator.alloc([]const u8, b.extra_args.len);
+        var built_a: usize = 0;
+        errdefer {
+            for (args_copy[0..built_a]) |a| allocator.free(a);
+            allocator.free(args_copy);
+        }
+        for (b.extra_args, 0..) |a, ai| {
+            args_copy[ai] = try allocator.dupe(u8, a);
+            built_a = ai + 1;
+        }
+        owned_browsers[i] = .{
+            .name = try allocator.dupe(u8, b.name),
+            .target_port = b.target_port,
+            .listen_port = if (b.listen_port != 0) b.listen_port else b.target_port,
+            .target_host = try allocator.dupe(u8, b.target_host),
+            .executable = try allocator.dupe(u8, b.executable),
+            .user_data_dir = try allocator.dupe(u8, b.user_data_dir),
+            .extra_args = args_copy,
+            .enabled = b.enabled,
+        };
+        built_b = i + 1;
+    }
+    out.browsers = owned_browsers;
+
+    var owned_rules = try allocator.alloc(DomainRule, src_cfg.domain_rules.len);
+    var built_r: usize = 0;
+    errdefer {
+        for (owned_rules[0..built_r]) |r| {
+            allocator.free(r.domain);
+            allocator.free(r.browser);
+        }
+        allocator.free(owned_rules);
+    }
+    for (src_cfg.domain_rules, 0..) |r, i| {
+        owned_rules[i] = .{
+            .domain = try allocator.dupe(u8, r.domain),
+            .browser = try allocator.dupe(u8, r.browser),
+        };
+        built_r = i + 1;
+    }
+    out.domain_rules = owned_rules;
+
+    return out;
 }

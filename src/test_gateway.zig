@@ -38,3 +38,28 @@ test "Gateway: GuidMap thread-safe session registration and lookup" {
     // Non-existent GUID remains null
     try testing.expect(map.get("non-existent-guid") == null);
 }
+
+
+test "Gateway: GuidMap.prunePort removes only matching port and bounds size" {
+    const allocator = testing.allocator;
+    var map = status.GuidMap.init(allocator);
+    defer map.deinit(allocator);
+
+    try map.put("g1", 9222, allocator);
+    try map.put("g2", 9222, allocator);
+    try map.put("g3", 9223, allocator);
+
+    map.prunePort(9222, allocator);
+    try testing.expect(map.get("g1") == null);
+    try testing.expect(map.get("g2") == null);
+    try testing.expectEqual(@as(?u16, 9223), map.get("g3"));
+
+    // Exceeding MAX_GUID_ENTRIES clears safely without unbounded growth
+    var i: usize = 0;
+    while (i < status.MAX_GUID_ENTRIES + 25) : (i += 1) {
+        var buf: [32]u8 = undefined;
+        const k = try std.fmt.bufPrint(&buf, "guid-{d}", .{i});
+        try map.put(k, 9222, allocator);
+    }
+    try testing.expect(map.count() <= status.MAX_GUID_ENTRIES);
+}

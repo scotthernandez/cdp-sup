@@ -260,6 +260,36 @@ pub fn recvSocket(s: std.posix.fd_t, buf: []u8) isize {
     }
 }
 
+pub fn setSocketTimeouts(s: std.posix.fd_t, timeout_ms: u32) void {
+    if (comptime builtin.os.tag == .windows) {
+        var ms: u32 = timeout_ms;
+        _ = win_ws2.setsockopt(s, win_ws2.SOL_SOCKET, win_ws2.SO_RCVTIMEO, @ptrCast(&ms), @sizeOf(u32));
+        _ = win_ws2.setsockopt(s, win_ws2.SOL_SOCKET, win_ws2.SO_SNDTIMEO, @ptrCast(&ms), @sizeOf(u32));
+    } else if (comptime builtin.os.tag == .macos or builtin.os.tag == .ios) {
+        const TimeVal = extern struct { tv_sec: isize, tv_usec: i32 };
+        const tv = TimeVal{
+            .tv_sec = @intCast(timeout_ms / 1000),
+            .tv_usec = @intCast((timeout_ms % 1000) * 1000),
+        };
+        const SOL_SOCKET_DARWIN: c_int = 0xffff;
+        const SO_SNDTIMEO_DARWIN: c_int = 0x1005;
+        const SO_RCVTIMEO_DARWIN: c_int = 0x1006;
+        _ = setsockopt(s, SOL_SOCKET_DARWIN, SO_RCVTIMEO_DARWIN, @ptrCast(&tv), @sizeOf(TimeVal));
+        _ = setsockopt(s, SOL_SOCKET_DARWIN, SO_SNDTIMEO_DARWIN, @ptrCast(&tv), @sizeOf(TimeVal));
+    } else {
+        const TimeVal = extern struct { tv_sec: isize, tv_usec: isize };
+        const tv = TimeVal{
+            .tv_sec = @intCast(timeout_ms / 1000),
+            .tv_usec = @intCast((timeout_ms % 1000) * 1000),
+        };
+        const SOL_SOCKET_LINUX: c_int = 1;
+        const SO_RCVTIMEO_LINUX: c_int = 20;
+        const SO_SNDTIMEO_LINUX: c_int = 21;
+        _ = setsockopt(s, SOL_SOCKET_LINUX, SO_RCVTIMEO_LINUX, @ptrCast(&tv), @sizeOf(TimeVal));
+        _ = setsockopt(s, SOL_SOCKET_LINUX, SO_SNDTIMEO_LINUX, @ptrCast(&tv), @sizeOf(TimeVal));
+    }
+}
+
 pub fn canBindPort(ip: [4]u8, port: u16) bool {
     initNetworking();
     if (comptime builtin.os.tag == .windows) {

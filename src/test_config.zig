@@ -127,3 +127,40 @@ test "Config: finalizeTopology allocates available port when target_port is 0" {
     try testing.expectEqual(cfg.browsers[0].target_port, cfg.browsers[0].listen_port);
     try testing.expectEqual(@as(usize, 1), cfg.browsers[0].extra_args.len);
 }
+
+
+test "Config: loadConfig parses JSON without leaking" {
+    const allocator = testing.allocator;
+    const cfg_path = "/tmp/cdp_sup_test_config.json";
+    try script.writeFile(cfg_path,
+        \\{
+        \\  "bind_address": "127.0.0.1",
+        \\  "lan_ip": "127.0.0.1",
+        \\  "status_port": 9440,
+        \\  "browsers": [
+        \\    {
+        \\      "name": "chrome",
+        \\      "target_port": 9442,
+        \\      "user_data_dir": "./data/test_chrome",
+        \\      "extra_args": ["--mute-audio"]
+        \\    }
+        \\  ],
+        \\  "domain_rules": [
+        \\    { "domain": "example.com", "browser": "chrome" }
+        \\  ],
+        \\  "reaper": { "orphan_tab_grace_seconds": 90 },
+        \\  "watchdog": { "idle_timeout_seconds": 600 }
+        \\}
+    );
+
+    var cfg = try config.loadConfig(allocator, cfg_path);
+    defer cfg.deinit(allocator);
+
+    try testing.expectEqual(@as(u16, 9440), cfg.status_port);
+    try testing.expectEqual(@as(u32, 90), cfg.reaper.orphan_tab_grace_seconds);
+    try testing.expectEqual(@as(u32, 600), cfg.watchdog.idle_timeout_seconds);
+    try testing.expectEqual(@as(usize, 1), cfg.browsers.len);
+    try testing.expectEqualStrings("--mute-audio", cfg.browsers[0].extra_args[0]);
+    try testing.expectEqual(@as(usize, 1), cfg.domain_rules.len);
+    try testing.expectEqualStrings("example.com", cfg.domain_rules[0].domain);
+}

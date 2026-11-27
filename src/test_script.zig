@@ -417,3 +417,42 @@ test "ScriptEngine: worker thread hook evaluation updates stack top" {
     try testing.expect(st.challenge_ok);
     try testing.expect(st.launch_ok);
 }
+
+
+test "ScriptEngine: evalShouldReapDetailed passes full tab and browser context" {
+    const allocator = testing.allocator;
+    var engine = try script.ScriptEngine.init(allocator, "");
+    defer engine.deinit();
+
+    const reap_orphan = engine.evalShouldReapDetailed(.{
+        .tab = .{
+            .id = "TAB123",
+            .url = "https://example.com",
+            .title = "Example",
+            .is_blank = false,
+            .is_orphan = true,
+            .age_seconds = 75,
+        },
+        .browser_name = "chrome",
+        .tab_count = 2,
+        .active_ws_count = 0,
+        .can_reap = true,
+    });
+    try testing.expect(reap_orphan);
+
+    const keep_active = engine.evalShouldReapDetailed(.{
+        .tab = .{
+            .id = "TAB456",
+            .url = "https://example.com",
+            .title = "Example",
+            .is_blank = false,
+            .is_orphan = false,
+            .age_seconds = 10,
+        },
+        .browser_name = "chrome",
+        .tab_count = 2,
+        .active_ws_count = 1,
+        .can_reap = true,
+    });
+    try testing.expect(!keep_active);
+}

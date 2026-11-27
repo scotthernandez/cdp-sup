@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      - name: Build and run native Zig unit tests
+        run: |
+          zig build build-test
+          ./zig-out/bin/test
+
+      - name: Cross-compile ReleaseSafe targets (Linux musl & Windows)
+        run: |
+          zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
+          zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe
+
+      - name: Build native binary and run CLI dry-runs
+        run: |
+          zig build -Doptimize=ReleaseSafe
+          ./zig-out/bin/cdp-sup --test
+          ./zig-out/bin/cdp-sup --test ./examples/modular_config

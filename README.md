@@ -51,8 +51,9 @@ flowchart TD
    - Probes port availability via live socket binding checks (`canBindPort`).
 4. **Resilient Lifecycle & Tab Hygiene**:
    - Watchdog polls `/json/version` every 5s with crash-loop cooldown protection; a POSIX child-reaper thread prevents `<defunct>` zombies on Linux/macOS.
-   - Tab reaper closes extra `about:blank` / newtab pages while protecting at least one anchor tab (`blank_page_count > 1`) so Chromium never exits unexpectedly.
-   - Idle-timeout browser culling guards against killing active sessions (`active_ws_count == 0` and `non_blank_tab_count == 0` required unless `?force=true`).
+   - Tab reaper closes extra `about:blank` / newtab pages and orphaned non-blank tabs left idle with no active client (`orphan_tab_grace_seconds = 60`), while preserving an anchor `about:blank` tab (`blank_page_count > 1`).
+   - Idle-timeout browser culling guards against killing active WS or 1:1 bridge sessions (`active_ws_count == 0` required; default `300`s).
+   - Launches serialize per target port (single-flight lock) and inject anti-background-discard flags.
 5. **Process Adoption Safety**:
    - Managed instances are tracked via isolated `./data/<name>/cdp-sup.pid` files. Restarting `cdp-sup` re-adopts managed browsers without disrupting active tabs and never touches personal/unmanaged browser processes.
 
@@ -70,7 +71,7 @@ zig build -Doptimize=ReleaseSafe
 zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe
 zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe
 
-# Build & run all 40 native Zig unit tests
+# Build & run all native Zig unit tests
 zig build build-test && ./zig-out/bin/test
 # Or run via the Zig test runner:
 zig build test --summary all
@@ -105,7 +106,7 @@ Supported flags (from [`src/main.zig`](src/main.zig)):
 | :--- | :--- |
 | `-c, --config <PATH>` | Path to `config.js` or a modular configuration directory (default: `./config.js`). |
 | `-b, --bind <IP>` | IP address to bind bridges and the gateway (default: `0.0.0.0`). |
-| `--idle-timeout <SEC>` | Auto-cull idle browsers after `SEC` seconds (default: `0` = disabled). |
+| `--idle-timeout <SEC>` | Auto-cull idle browsers after `SEC` seconds (default: `300`, `0` = disabled). |
 | `--init`, `--init-rules` | Generate default `config.js` in the current directory. |
 | `--test`, `--test-rules [PATH]` | Validate and dry-run configuration (default: `./config.js`). |
 | `-h, --help` | Print CLI help information. |
@@ -152,7 +153,7 @@ Launch alongside a virtual display (`Xvfb`) or inside a container exposing `:922
 
 ## Testing & Verification
 
-- **40 Native Zig Unit Tests**: Cover configuration topology, socket piping, HTTP parsing, QuickJS cross-thread stack-top updates, watchdog cooldowns, blank-tab anchor protection, and active WebSocket idle-cull guards. Every exported module is analyzed at compile time via `std.testing.refAllDecls(@This())` in [`src/root.zig`](src/root.zig).
+- **46 Native Zig Unit Tests**: Cover configuration topology, socket piping, HTTP parsing, QuickJS cross-thread stack-top updates, watchdog cooldowns, blank-tab anchor protection, and active WebSocket idle-cull guards. Every exported module is analyzed at compile time via `std.testing.refAllDecls(@This())` in [`src/root.zig`](src/root.zig).
 - **CLI Dry-Run Validation (`--test`)**:
   ```bash
   ./zig-out/bin/cdp-sup --test
@@ -171,3 +172,9 @@ Launch alongside a virtual display (`Xvfb`) or inside a container exposing `:922
 | **[docs/FRAMEWORK_EXAMPLES.md](docs/FRAMEWORK_EXAMPLES.md)** | Copy-paste client examples for Playwright (Python/Node), Puppeteer, Selenium, and raw HTTP/WS. |
 | **[docs/TESTING_AND_VALIDATION.md](docs/TESTING_AND_VALIDATION.md)** | CLI `--test` runner, native Zig unit suite details, and CI/CD templates. |
 | **[docs/README.md](docs/README.md)** | Quick documentation index inside `docs/`. |
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

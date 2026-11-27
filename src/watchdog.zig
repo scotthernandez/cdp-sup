@@ -2,11 +2,13 @@ const std = @import("std");
 const config = @import("config.zig");
 const launcher = @import("launcher.zig");
 const script = @import("script.zig");
+const sync = @import("sync.zig");
 const time = @import("time.zig");
 
 pub const BrowserWatchState = struct {
     consecutive_failures: u32 = 0,
     cooldown_until: i64 = 0,
+    desired_running: bool = false,
 };
 
 pub const WatchdogService = struct {
@@ -15,12 +17,14 @@ pub const WatchdogService = struct {
     states: []BrowserWatchState,
     running: std.atomic.Value(bool),
     script_engine: ?*script.ScriptEngine = null,
-    mutex: script.Mutex = .{},
+    mutex: sync.Mutex = .{},
 
     pub fn init(allocator: std.mem.Allocator, cfg: config.Config, s_engine: ?*script.ScriptEngine) !WatchdogService {
         const states = try allocator.alloc(BrowserWatchState, cfg.browsers.len);
         for (states) |*s| {
-            s.* = .{};
+            s.* = .{
+                .desired_running = !cfg.watchdog.lazy,
+            };
         }
 
         return .{
@@ -34,6 +38,31 @@ pub const WatchdogService = struct {
 
     pub fn deinit(self: *WatchdogService) void {
         self.allocator.free(self.states);
+    }
+
+    pub fn setBrowserDesired(self: *WatchdogService, port: u16, desired: bool) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.cfg.browsers, 0..) |b, i| {
+            if (b.target_port == port) {
+                self.states[i].desired_running = desired;
+                if (!desired) {
+                    self.states[i].consecutive_failures = 0;
+                }
+                break;
+            }
+        }
+    }
+
+    pub fn isBrowserDesired(self: *WatchdogService, port: u16) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.cfg.browsers, 0..) |b, i| {
+            if (b.target_port == port) {
+                return self.states[i].desired_running;
+            }
+        }
+        return false;
     }
 
     pub fn isBrowserInCooldown(self: *WatchdogService, port: u16) bool {
@@ -101,14 +130,16 @@ pub const WatchdogService = struct {
                 if (!b.enabled) continue;
                 launcher.ensureRunning(self.allocator, b, self.script_engine, false) catch |err| {
                     std.log.warn("[WATCHDOG] Initial start failed for {s}: {any}", .{ b.name, err });
+                    self.mutex.lock();
                     self.states[i].consecutive_failures += 1;
+                    self.mutex.unlock();
                 };
             }
         }
 
         while (self.running.load(.acquire)) {
             time.sleepUs(interval_us);
-
+            if (!self.running.load(.acquire)) break;
             if (!self.cfg.watchdog.auto_restart) continue;
 
             const now = time.getTimestamp();
@@ -116,36 +147,42 @@ pub const WatchdogService = struct {
             for (self.cfg.browsers, 0..) |b, i| {
                 if (!b.enabled) continue;
 
-                var state = &self.states[i];
-
+                // Snapshot state before any blocking network I/O
                 self.mutex.lock();
-                // Check if in cooldown
-                if (now < state.cooldown_until) {
-                    self.mutex.unlock();
-                    continue;
-                }
+                const in_cooldown = now < self.states[i].cooldown_until;
+                const desired = self.states[i].desired_running;
+                self.mutex.unlock();
+
+                if (in_cooldown) continue;
 
                 if (launcher.isBrowserHealthy(self.allocator, b.target_host, b.target_port)) {
-                    // Reset failure counter on healthy check
-                    if (state.consecutive_failures > 0) {
-                        state.consecutive_failures = 0;
-                        state.cooldown_until = 0;
+                    const adoptable = launcher.isProcessAdoptable(self.allocator, b);
+                    self.mutex.lock();
+                    if (self.states[i].consecutive_failures > 0) {
+                        self.states[i].consecutive_failures = 0;
+                        self.states[i].cooldown_until = 0;
                         std.log.info("[WATCHDOG] Browser {s} (port {d}) is healthy again.", .{ b.name, b.target_port });
+                    }
+                    if (adoptable) {
+                        self.states[i].desired_running = true;
                     }
                     self.mutex.unlock();
                     continue;
                 }
 
-                // In lazy mode, if a browser hasn't been started yet (or was shut down),
-                // we do not aggressively auto-spawn it in the background loop until requested.
-                if (self.cfg.watchdog.lazy and state.consecutive_failures == 0) {
+                // Do not auto-spawn idle/culled browsers in lazy mode unless previously requested
+                if (self.cfg.watchdog.lazy and !desired) {
+                    continue;
+                }
+
+                self.mutex.lock();
+                if ((self.cfg.watchdog.lazy and !self.states[i].desired_running) or (now < self.states[i].cooldown_until)) {
                     self.mutex.unlock();
                     continue;
                 }
 
-                // Browser is unhealthy
-                state.consecutive_failures += 1;
-                const failure_count = state.consecutive_failures;
+                self.states[i].consecutive_failures += 1;
+                const failure_count = self.states[i].consecutive_failures;
                 std.log.warn("[WATCHDOG] Browser {s} (port {d}) is down! Failure {d}/{d}", .{
                     b.name,
                     b.target_port,
@@ -154,7 +191,7 @@ pub const WatchdogService = struct {
                 });
 
                 if (failure_count >= self.cfg.watchdog.max_consecutive_failures) {
-                    state.cooldown_until = now + @as(i64, self.cfg.watchdog.cooldown_seconds);
+                    self.states[i].cooldown_until = now + @as(i64, self.cfg.watchdog.cooldown_seconds);
                     self.mutex.unlock();
                     std.log.err("[WATCHDOG] Browser {s} exceeded max consecutive failures ({d}). Cooling down for {d}s to prevent thrashing.", .{
                         b.name,
@@ -165,7 +202,7 @@ pub const WatchdogService = struct {
                 }
                 self.mutex.unlock();
 
-                // Attempt auto-restart
+                // Attempt auto-restart outside the state lock
                 launcher.ensureRunning(self.allocator, b, self.script_engine, true) catch |err| {
                     std.log.err("[WATCHDOG] Auto-restart failed for {s}: {any}", .{ b.name, err });
                 };

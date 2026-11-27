@@ -4,6 +4,7 @@ const config = @import("config.zig");
 const main = @import("main.zig");
 const time = @import("time.zig");
 const launcher = @import("launcher.zig");
+const sync = @import("sync.zig");
 
 pub const qjs = struct {
     pub const JSRuntime = opaque {};
@@ -157,6 +158,16 @@ pub const TabInfo = struct {
     url: []const u8,
     title: []const u8,
     is_blank: bool = false,
+    is_orphan: bool = false,
+    age_seconds: i64 = 0,
+};
+
+pub const ReapContext = struct {
+    tab: TabInfo,
+    browser_name: []const u8 = "",
+    tab_count: usize = 0,
+    active_ws_count: usize = 0,
+    can_reap: bool = false,
 };
 
 pub fn jsConsoleLog(ctx: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
@@ -582,19 +593,7 @@ pub const LaunchResult = struct {
     }
 };
 
-pub const Mutex = struct {
-    state: std.atomic.Mutex = .unlocked,
-
-    pub fn lock(self: *Mutex) void {
-        while (!self.state.tryLock()) {
-            std.atomic.spinLoopHint();
-        }
-    }
-
-    pub fn unlock(self: *Mutex) void {
-        self.state.unlock();
-    }
-};
+pub const Mutex = sync.Mutex;
 
 pub const ScriptEngine = struct {
     allocator: std.mem.Allocator,
@@ -961,9 +960,11 @@ pub const ScriptEngine = struct {
         return .failover;
     }
 
-    pub fn evalShouldReap(self: *ScriptEngine, is_blank: bool, can_reap: bool) bool {
+    pub fn evalShouldReapDetailed(self: *ScriptEngine, r_ctx: ReapContext) bool {
         self.lockJs();
         defer self.mutex.unlock();
+
+        const default_decision = r_ctx.can_reap and (r_ctx.tab.is_blank or r_ctx.tab.is_orphan);
 
         const global = qjs.JS_GetGlobalObject(self.ctx);
         defer qjs.JS_FreeValue(self.ctx, global);
@@ -972,14 +973,26 @@ pub const ScriptEngine = struct {
         defer qjs.JS_FreeValue(self.ctx, fn_val);
 
         if (qjs.JS_IsFunction(self.ctx, fn_val) == 0) {
-            return can_reap and is_blank;
+            return default_decision;
         }
 
         const ctx_obj = qjs.JS_NewObject(self.ctx);
         const tab_obj = qjs.JS_NewObject(self.ctx);
-        _ = qjs.JS_SetPropertyStr(self.ctx, tab_obj, "is_blank", qjs.JS_NewBool(self.ctx, if (is_blank) 1 else 0));
+        _ = qjs.JS_SetPropertyStr(self.ctx, tab_obj, "id", qjs.JS_NewStringLen(self.ctx, r_ctx.tab.id.ptr, r_ctx.tab.id.len));
+        _ = qjs.JS_SetPropertyStr(self.ctx, tab_obj, "url", qjs.JS_NewStringLen(self.ctx, r_ctx.tab.url.ptr, r_ctx.tab.url.len));
+        _ = qjs.JS_SetPropertyStr(self.ctx, tab_obj, "title", qjs.JS_NewStringLen(self.ctx, r_ctx.tab.title.ptr, r_ctx.tab.title.len));
+        _ = qjs.JS_SetPropertyStr(self.ctx, tab_obj, "is_blank", qjs.JS_NewBool(self.ctx, if (r_ctx.tab.is_blank) 1 else 0));
+        _ = qjs.JS_SetPropertyStr(self.ctx, tab_obj, "is_orphan", qjs.JS_NewBool(self.ctx, if (r_ctx.tab.is_orphan) 1 else 0));
+        _ = qjs.JS_SetPropertyStr(self.ctx, tab_obj, "age_seconds", qjs.JS_NewInt64(self.ctx, r_ctx.tab.age_seconds));
         _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "tab", tab_obj);
-        _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "can_reap", qjs.JS_NewBool(self.ctx, if (can_reap) 1 else 0));
+
+        const browser_obj = qjs.JS_NewObject(self.ctx);
+        _ = qjs.JS_SetPropertyStr(self.ctx, browser_obj, "name", qjs.JS_NewStringLen(self.ctx, r_ctx.browser_name.ptr, r_ctx.browser_name.len));
+        _ = qjs.JS_SetPropertyStr(self.ctx, browser_obj, "tab_count", qjs.JS_NewInt32(self.ctx, @intCast(r_ctx.tab_count)));
+        _ = qjs.JS_SetPropertyStr(self.ctx, browser_obj, "active_ws_count", qjs.JS_NewInt32(self.ctx, @intCast(r_ctx.active_ws_count)));
+        _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "browser", browser_obj);
+
+        _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "can_reap", qjs.JS_NewBool(self.ctx, if (r_ctx.can_reap) 1 else 0));
 
         var args = [_]qjs.JSValue{ctx_obj};
         const result = qjs.JS_Call(self.ctx, fn_val, global, 1, &args);
@@ -988,10 +1001,24 @@ pub const ScriptEngine = struct {
 
         if (qjs.JS_IsException(result)) {
             logJsException(self.ctx, "Exception in should_reap(ctx)");
-            return can_reap and is_blank;
+            return default_decision;
         }
 
         return qjs.JS_ToBool(self.ctx, result) != 0;
+    }
+
+    pub fn evalShouldReap(self: *ScriptEngine, is_blank: bool, can_reap: bool) bool {
+        return self.evalShouldReapDetailed(.{
+            .tab = .{
+                .id = "",
+                .url = if (is_blank) "about:blank" else "",
+                .title = "",
+                .is_blank = is_blank,
+                .is_orphan = false,
+                .age_seconds = 0,
+            },
+            .can_reap = can_reap,
+        });
     }
 
     fn parseFlagsArray(

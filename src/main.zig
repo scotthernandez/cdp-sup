@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const config = @import("config.zig");
 const bridge = @import("bridge.zig");
 const reaper = @import("reaper.zig");
@@ -8,10 +9,42 @@ const script = @import("script.zig");
 const time = @import("time.zig");
 
 pub var io: std.Io = undefined;
+var shutdown_requested = std.atomic.Value(bool).init(false);
+
+fn handlePosixSignal(_: std.posix.SIG) callconv(.c) void {
+    shutdown_requested.store(true, .release);
+}
+
+const win_ctrl = if (builtin.os.tag == .windows) struct {
+    extern "kernel32" fn SetConsoleCtrlHandler(
+        HandlerRoutine: ?*const fn (c_ulong) callconv(.winapi) c_int,
+        Add: c_int,
+    ) callconv(.winapi) c_int;
+
+    fn handler(_: c_ulong) callconv(.winapi) c_int {
+        shutdown_requested.store(true, .release);
+        return 1;
+    }
+} else struct {};
+
+fn installSignalHandlers() void {
+    if (comptime builtin.os.tag == .windows) {
+        _ = win_ctrl.SetConsoleCtrlHandler(win_ctrl.handler, 1);
+    } else if (comptime builtin.os.tag != .wasi) {
+        const act = std.posix.Sigaction{
+            .handler = .{ .handler = handlePosixSignal },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.INT, &act, null);
+        std.posix.sigaction(std.posix.SIG.TERM, &act, null);
+    }
+}
 
 pub fn main(init: std.process.Init) !void {
     io = init.io;
     const allocator = std.heap.smp_allocator;
+    installSignalHandlers();
 
     std.debug.print(
         \\
@@ -21,7 +54,6 @@ pub fn main(init: std.process.Init) !void {
         \\
     , .{});
 
-    // Parse CLI arguments
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var config_path: []const u8 = "config.js";
@@ -38,7 +70,7 @@ pub fn main(init: std.process.Init) !void {
                 \\Options:
                 \\  -c, --config <PATH>       Path to config.js or config directory (default: ./config.js)
                 \\  -b, --bind <IP>           IP address to bind bridges and gateway (default: 0.0.0.0)
-                \\  --idle-timeout <SEC>      Auto-cull idle browsers after SEC seconds (default: 0 = disabled)
+                \\  --idle-timeout <SEC>      Auto-cull idle browsers after SEC seconds (default: 300, 0 = disabled)
                 \\  --init, --init-rules      Generate default config.js in current directory
                 \\  --test, --test-rules [P]  Validate and dry-run configuration (default: ./config.js)
                 \\  -h, --help                Print help information
@@ -120,11 +152,10 @@ pub fn main(init: std.process.Init) !void {
         cfg.watchdog.idle_timeout_seconds = timeout;
     }
 
-    // 2. Initialize QuickJS Scripting Engine
+    // 3. Initialize QuickJS Scripting Engine & finalize dynamic browser topology
     var script_engine = try script.ScriptEngine.init(allocator, cfg.script_path);
     defer script_engine.deinit();
 
-    // 3. Finalize dynamic browser topology & port allocation via configure_browsers hook
     try config.finalizeTopology(allocator, &cfg, &script_engine);
 
     std.debug.print("Active config initialized for {d} browser(s). Binding to {s} (LAN IP: {s}, Base Port: {d})\n\n", .{
@@ -134,27 +165,29 @@ pub fn main(init: std.process.Init) !void {
         cfg.base_port,
     });
 
-    // 3. Start Watchdog Service (Process Auto-Spawner & Auto-Healer)
+    // 4. Start Watchdog Service
     var watchdog_service = try watchdog.WatchdogService.init(allocator, cfg, &script_engine);
     defer watchdog_service.deinit();
     try watchdog_service.start();
 
-    // 4. Start Reaper & Sentinel Service
+    // 5. Start Reaper & Sentinel Service
     var reaper_service = try reaper.ReaperService.init(allocator, cfg, &watchdog_service, &script_engine);
     defer reaper_service.deinit();
     try reaper_service.start();
 
-    // 5. Start Unified Gateway & Status HTTP Server
+    // 6. Start Unified Gateway & Status HTTP Server
     var status_server = status.StatusServer.init(allocator, cfg, &reaper_service, &watchdog_service, &script_engine);
     defer status_server.deinit();
     try status_server.start();
 
-    // 6. Start TCP Port Bridges (only if an external listen_port differs from target_port)
+    // 7. Start TCP Port Bridges
     var bridges = try allocator.alloc(bridge.BridgeServer, cfg.browsers.len);
     defer allocator.free(bridges);
 
     for (cfg.browsers, 0..) |b, i| {
         bridges[i] = bridge.BridgeServer.init(allocator, cfg.bind_address, b, &script_engine);
+        bridges[i].reaper_service = &reaper_service;
+        bridges[i].watchdog_service = &watchdog_service;
         if (b.listen_port != 0 and b.listen_port != b.target_port) {
             try bridges[i].start();
             std.debug.print("  [Bridge] {s}: http://{s}:{d} -> internal port {d}\n", .{
@@ -173,8 +206,15 @@ pub fn main(init: std.process.Init) !void {
 
     std.debug.print("\n[cdp-sup] Daemon running. Press Ctrl+C to exit.\n", .{});
 
-    // Main supervisor sleep loop
-    while (true) {
-        time.sleepMs(10_000);
+    while (!shutdown_requested.load(.acquire)) {
+        time.sleepMs(250);
+    }
+
+    std.log.info("[SUPERVISOR] Shutdown signal received; stopping background services...", .{});
+    watchdog_service.running.store(false, .release);
+    reaper_service.running.store(false, .release);
+    status_server.running.store(false, .release);
+    for (bridges) |*br| {
+        br.running.store(false, .release);
     }
 }

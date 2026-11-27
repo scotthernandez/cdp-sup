@@ -285,11 +285,12 @@ function on_challenge(ctx) {
 
 ## 4. Tab Hygiene Reaper: `should_reap(ctx)`
 
-Fired during periodic tab sweeps (default: every 60 seconds) for discovered page targets after native tab-floor and anchor-tab checks (`canReapBlankTab`, requiring `page_count > keep_minimum_tabs` and `blank_page_count > 1` for blank tabs).
+Fired during periodic tab sweeps (default: every 30 seconds) for blank tabs past `blank_tab_grace_seconds` (`30`s) and orphaned non-blank tabs left idle past `orphan_tab_grace_seconds` (`60`s) while `active_ws_count === 0`. Before closing a browser's last active non-blank tab, `cdp-sup` opens a clean `about:blank` anchor tab so Chromium stays alive until idle-culled.
 
 ### Parameters (`ReapContext`)
-- **`ctx.tab`**: `{ is_blank: boolean }` (`true` when URL is `about:blank`, `chrome://newtab/`, or empty).
-- **`ctx.can_reap`**: `boolean` &rarr; **`false`** if closing this tab would violate `keep_minimum_tabs` or the anchor blank-tab guard.
+- **`ctx.tab`**: `{ id: string, url: string, title: string, is_blank: boolean, is_orphan: boolean, age_seconds: number }`.
+- **`ctx.browser`**: `{ name: string, tab_count: number, active_ws_count: number }`.
+- **`ctx.can_reap`**: `boolean` &rarr; **`false`** if closing this tab would violate `keep_minimum_tabs` or the anchor blank-tab guard (`blank_page_count > 1`).
 
 ### Return Value
 - `true`: Close the tab via CDP (`/json/close/<id>`).
@@ -299,12 +300,12 @@ Fired during periodic tab sweeps (default: every 60 seconds) for discovered page
 ```javascript
 function should_reap(ctx) {
   // Safety guard: Never close tab if it violates minimum/anchor tab protection
-  if (!ctx.can_reap) {
+  if (!ctx || !ctx.can_reap) {
     return false;
   }
 
-  // Close extra blank tabs and stale newtab pages
-  if (ctx.tab && ctx.tab.is_blank) {
+  // Close extra blank tabs and orphaned non-blank tabs left behind by disconnected clients
+  if (ctx.tab && (ctx.tab.is_blank || ctx.tab.is_orphan)) {
     return true;
   }
 

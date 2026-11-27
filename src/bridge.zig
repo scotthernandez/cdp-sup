@@ -2,7 +2,9 @@ const std = @import("std");
 const config = @import("config.zig");
 const launcher = @import("launcher.zig");
 const net_util = @import("net_util.zig");
+const reaper = @import("reaper.zig");
 const script = @import("script.zig");
+const watchdog = @import("watchdog.zig");
 
 pub const pipeDirect = net_util.pipeDirect;
 pub const setBlocking = net_util.setBlocking;
@@ -15,6 +17,8 @@ pub const BridgeServer = struct {
     bind_address: []const u8,
     running: std.atomic.Value(bool),
     script_engine: ?*script.ScriptEngine = null,
+    reaper_service: ?*reaper.ReaperService = null,
+    watchdog_service: ?*watchdog.WatchdogService = null,
 
     pub fn init(allocator: std.mem.Allocator, bind_address: []const u8, browser: config.BrowserConfig, s_engine: ?*script.ScriptEngine) BridgeServer {
         return .{
@@ -33,7 +37,6 @@ pub const BridgeServer = struct {
 
     fn runListener(self: *BridgeServer) void {
         const port = self.browser.listen_port;
-        // Safety guard: prevent fatal recursive feedback loop if listen_port equals target_port
         if (port == 0 or port == self.browser.target_port) {
             std.log.info("[BRIDGE] Direct access configured for {s} on port {d} (bridge proxy bypassed to prevent loop)", .{
                 self.browser.name,
@@ -77,25 +80,32 @@ pub const BridgeServer = struct {
     fn handleConnection(self: *BridgeServer, client_fd: std.posix.fd_t) void {
         defer net_util.closeSocket(client_fd);
 
-        // Safety guard against recursive forwarding
         if (self.browser.target_port == self.browser.listen_port) {
             std.log.err("[BRIDGE] Fatal recursion loop prevented: target_port {d} equals listen_port {d}!", .{ self.browser.target_port, self.browser.listen_port });
             return;
         }
 
-        // 1. Ensure target browser is running (Socket-activation / on-demand launch)
+        if (self.watchdog_service) |wd| {
+            wd.setBrowserDesired(self.browser.target_port, true);
+        }
+
         launcher.ensureRunning(self.allocator, self.browser, self.script_engine, false) catch |err| {
             std.log.warn("[BRIDGE] Could not ensure {s} is running: {any}", .{ self.browser.name, err });
         };
 
-        // 2. Connect to upstream browser CDP port
         const target_fd = net_util.connectTcp(.{ 127, 0, 0, 1 }, self.browser.target_port) catch |err| {
             std.log.warn("[BRIDGE] Failed to connect to backend 127.0.0.1:{d} ({s}): {any}", .{ self.browser.target_port, self.browser.name, err });
             return;
         };
         defer net_util.closeSocket(target_fd);
 
-        // 3. Bidirectional pipe
+        if (self.reaper_service) |rs| {
+            rs.beginWebSocket(self.browser.target_port);
+        }
+        defer if (self.reaper_service) |rs| {
+            rs.endWebSocket(self.browser.target_port);
+        };
+
         const upstream_thread = std.Thread.spawn(.{}, net_util.pipeDirect, .{ client_fd, target_fd }) catch |err| {
             std.log.err("[BRIDGE] Failed to spawn pipe worker: {any}", .{err});
             return;

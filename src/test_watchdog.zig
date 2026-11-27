@@ -9,9 +9,10 @@ test "Watchdog: failure counter and cooldown circuit-breaker" {
 
     var browsers = try allocator.alloc(config.BrowserConfig, 1);
     browsers[0] = .{
-        .name = "test_browser",
+        .name = "test_chrome",
         .target_port = 9222,
         .listen_port = 9222,
+        .enabled = true,
     };
 
     var cfg = config.Config{
@@ -33,27 +34,24 @@ test "Watchdog: failure counter and cooldown circuit-breaker" {
     try testing.expectEqual(@as(u32, 0), service.states[0].consecutive_failures);
     try testing.expectEqual(@as(i64, 0), service.states[0].cooldown_until);
 
-    // Simulate 2 failures (below threshold)
+    try testing.expect(!service.isBrowserInCooldown(9222));
+
     service.states[0].consecutive_failures += 1;
     service.states[0].consecutive_failures += 1;
     try testing.expectEqual(@as(u32, 2), service.states[0].consecutive_failures);
-    try testing.expect(service.states[0].cooldown_until == 0);
+    try testing.expect(!service.isBrowserInCooldown(9222));
 
-    // Simulate 3rd failure (trips circuit breaker)
     service.states[0].consecutive_failures += 1;
-    const now: i64 = 1000;
     if (service.states[0].consecutive_failures >= cfg.watchdog.max_consecutive_failures) {
-        service.states[0].cooldown_until = now + @as(i64, cfg.watchdog.cooldown_seconds);
+        service.states[0].cooldown_until = @import("time.zig").getTimestamp() + @as(i64, cfg.watchdog.cooldown_seconds);
     }
 
-    try testing.expectEqual(@as(u32, 3), service.states[0].consecutive_failures);
-    try testing.expectEqual(@as(i64, 1060), service.states[0].cooldown_until);
+    try testing.expect(service.isBrowserInCooldown(9222));
 
-    // Simulate recovery
     service.states[0].consecutive_failures = 0;
     service.states[0].cooldown_until = 0;
+    try testing.expect(!service.isBrowserInCooldown(9222));
     try testing.expectEqual(@as(u32, 0), service.states[0].consecutive_failures);
-    try testing.expectEqual(@as(i64, 0), service.states[0].cooldown_until);
 }
 
 test "Watchdog: isBrowserInCooldown and setBrowserCooldownByName" {
@@ -83,47 +81,79 @@ test "Watchdog: isBrowserInCooldown and setBrowserCooldownByName" {
     var service = try watchdog.WatchdogService.init(allocator, cfg, null);
     defer service.deinit();
 
-    // Initially neither browser is in cooldown
     try testing.expect(!service.isBrowserInCooldown(9222));
     try testing.expect(!service.isBrowserInCooldown(9224));
     try testing.expect(!service.isBrowserInCooldownByName("chrome"));
 
-    // Set cooldown on chrome
     service.setBrowserCooldown(9222, 45);
     try testing.expect(service.isBrowserInCooldown(9222));
     try testing.expect(service.isBrowserInCooldownByName("chrome"));
     try testing.expect(!service.isBrowserInCooldown(9224));
 
-    // Set cooldown on edge by name
     const edge_port = service.setBrowserCooldownByName("edge", 30);
     try testing.expectEqual(@as(?u16, 9224), edge_port);
     try testing.expect(service.isBrowserInCooldown(9224));
     try testing.expect(service.isBrowserInCooldownByName("edge"));
 }
 
-
-test "Reaper: blank tab guard, idle cull guard, and active WebSocket tracking" {
+test "Watchdog: desired_running tracks lazy activation and clear on cull" {
     const allocator = testing.allocator;
 
-    // 1. Protect sole anchor about:blank tab even past grace period; reap only extra blank tabs
+    var browsers = try allocator.alloc(config.BrowserConfig, 1);
+    browsers[0] = .{ .name = "chrome", .target_port = 9222, .listen_port = 9222 };
+    var cfg = config.Config{
+        .browsers = browsers,
+        .watchdog = .{ .lazy = true },
+    };
+    defer cfg.deinit(allocator);
+
+    var service = try watchdog.WatchdogService.init(allocator, cfg, null);
+    defer service.deinit();
+
+    try testing.expect(!service.isBrowserDesired(9222));
+    service.setBrowserDesired(9222, true);
+    service.states[0].consecutive_failures = 2;
+    try testing.expect(service.isBrowserDesired(9222));
+
+    service.setBrowserDesired(9222, false);
+    try testing.expect(!service.isBrowserDesired(9222));
+    try testing.expectEqual(@as(u32, 0), service.states[0].consecutive_failures);
+}
+
+test "Reaper: blank tab guard, orphan expiration, per-browser isolation, and idle cull guard" {
+    const allocator = testing.allocator;
+
+    // 1. Blank URL recognition across Chromium variants
+    try testing.expect(reaper.ReaperService.isBlankUrl(""));
+    try testing.expect(reaper.ReaperService.isBlankUrl("about:blank"));
+    try testing.expect(reaper.ReaperService.isBlankUrl("chrome://newtab/"));
+    try testing.expect(reaper.ReaperService.isBlankUrl("edge://newtab/"));
+    try testing.expect(reaper.ReaperService.isBlankUrl("brave://newtab/"));
+    try testing.expect(!reaper.ReaperService.isBlankUrl("https://example.com"));
+
+    // 2. Protect sole anchor blank tab; reap only extra blank tabs past grace
     try testing.expect(!reaper.ReaperService.canReapBlankTab(2, 1, 1, 60, 30));
     try testing.expect(reaper.ReaperService.canReapBlankTab(3, 2, 1, 60, 30));
     try testing.expect(!reaper.ReaperService.canReapBlankTab(3, 2, 1, 10, 30));
     try testing.expect(!reaper.ReaperService.canReapBlankTab(1, 1, 1, 60, 30));
 
-    // 2. Do not idle-cull while WebSockets are active or non-blank tabs are open
-    try testing.expect(!reaper.ReaperService.shouldCullIdleBrowser(300, true, 1, 0, 1, 100, 500));
-    try testing.expect(!reaper.ReaperService.shouldCullIdleBrowser(300, true, 1, 1, 0, 100, 500));
-    try testing.expect(!reaper.ReaperService.shouldCullIdleBrowser(300, true, 1, 0, 0, 300, 500));
-    try testing.expect(reaper.ReaperService.shouldCullIdleBrowser(300, true, 1, 0, 0, 100, 500));
+    // 3. Orphan non-blank tab countdown/expiration when active_ws_count == 0
+    try testing.expect(reaper.ReaperService.shouldStartOrphanCountdown(false, 0));
+    try testing.expect(!reaper.ReaperService.shouldStartOrphanCountdown(false, 1));
+    try testing.expect(!reaper.ReaperService.shouldStartOrphanCountdown(true, 0));
+    try testing.expect(!reaper.ReaperService.isOrphanTabExpired(100, 150, 60, 0));
+    try testing.expect(reaper.ReaperService.isOrphanTabExpired(100, 160, 60, 0));
+    try testing.expect(!reaper.ReaperService.isOrphanTabExpired(100, 200, 60, 1));
 
-    // 3. Atomic WebSocket refcounting on ReaperService
-    var browsers = try allocator.alloc(config.BrowserConfig, 1);
-    browsers[0] = .{
-        .name = "chrome",
-        .target_port = 9222,
-        .listen_port = 9222,
-    };
+    // 4. Idle-cull allowed when active_ws_count == 0 past timeout, blocked when WS active
+    try testing.expect(!reaper.ReaperService.shouldCullIdleBrowser(300, true, 1, 100, 500));
+    try testing.expect(!reaper.ReaperService.shouldCullIdleBrowser(300, true, 0, 300, 500));
+    try testing.expect(reaper.ReaperService.shouldCullIdleBrowser(300, true, 0, 100, 500));
+
+    // 5. Per-browser tab tracker isolation and WS refcounting
+    var browsers = try allocator.alloc(config.BrowserConfig, 2);
+    browsers[0] = .{ .name = "chrome", .target_port = 9222, .listen_port = 9222 };
+    browsers[1] = .{ .name = "edge", .target_port = 9223, .listen_port = 9223 };
     var cfg = config.Config{ .browsers = browsers };
     defer cfg.deinit(allocator);
 
@@ -133,6 +163,21 @@ test "Reaper: blank tab guard, idle cull guard, and active WebSocket tracking" {
     var r_svc = try reaper.ReaperService.init(allocator, cfg, null, &s_engine);
     defer r_svc.deinit();
 
+    var tab_a = reaper.TrackedTab{ .first_seen = 100, .idle_since = 0 };
+    @memcpy(tab_a.id[0..5], "tab_a");
+    tab_a.id_len = 5;
+    try r_svc.statuses[0].tracked_tabs.append(allocator, tab_a);
+
+    var tab_b = reaper.TrackedTab{ .first_seen = 100, .idle_since = 0 };
+    @memcpy(tab_b.id[0..5], "tab_b");
+    tab_b.id_len = 5;
+    try r_svc.statuses[1].tracked_tabs.append(allocator, tab_b);
+
+    // Pruning browser 1 does not touch browser 0's tracked tabs
+    reaper.ReaperService.pruneTrackedTabs(&r_svc.statuses[1].tracked_tabs, &.{});
+    try testing.expectEqual(@as(usize, 0), r_svc.statuses[1].tracked_tabs.items.len);
+    try testing.expectEqual(@as(usize, 1), r_svc.statuses[0].tracked_tabs.items.len);
+
     try testing.expectEqual(@as(usize, 0), r_svc.activeWebSocketCount(9222));
     r_svc.beginWebSocket(9222);
     r_svc.beginWebSocket(9222);
@@ -141,6 +186,6 @@ test "Reaper: blank tab guard, idle cull guard, and active WebSocket tracking" {
     r_svc.endWebSocket(9222);
     try testing.expectEqual(@as(usize, 1), r_svc.activeWebSocketCount(9222));
     r_svc.endWebSocket(9222);
-    r_svc.endWebSocket(9222); // Clamp safely at zero
+    r_svc.endWebSocket(9222);
     try testing.expectEqual(@as(usize, 0), r_svc.activeWebSocketCount(9222));
 }

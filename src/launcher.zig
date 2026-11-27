@@ -6,6 +6,29 @@ const main = @import("main.zig");
 const time = @import("time.zig");
 const script = @import("script.zig");
 const net_util = @import("net_util.zig");
+const sync = @import("sync.zig");
+
+const PortLockSlot = struct {
+    port: u16 = 0,
+    mutex: sync.Mutex = .{},
+};
+
+var port_lock_table_mutex: sync.Mutex = .{};
+var port_lock_slots: [64]PortLockSlot = @splat(.{});
+
+fn acquirePortMutex(port: u16) *sync.Mutex {
+    port_lock_table_mutex.lock();
+    defer port_lock_table_mutex.unlock();
+
+    for (&port_lock_slots) |*slot| {
+        if (slot.port == port) return &slot.mutex;
+        if (slot.port == 0) {
+            slot.port = port;
+            return &slot.mutex;
+        }
+    }
+    return &port_lock_slots[0].mutex;
+}
 
 pub fn fileExists(path: []const u8) bool {
     var buf: [4096:0]u8 = undefined;
@@ -50,6 +73,7 @@ const win_k32 = if (builtin.os.tag == .windows) struct {
     extern "kernel32" fn CreateDirectoryA(lpPathName: [*:0]const u8, lpSecurityAttributes: ?*anyopaque) callconv(.winapi) c_int;
     extern "kernel32" fn GetProcessId(Process: ?*anyopaque) callconv(.winapi) u32;
     extern "kernel32" fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: c_int, dwProcessId: u32) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn TerminateProcess(hProcess: ?*anyopaque, uExitCode: c_uint) callconv(.winapi) c_int;
     extern "kernel32" fn CloseHandle(hObject: ?*anyopaque) callconv(.winapi) c_int;
     extern "kernel32" fn GetExitCodeProcess(hProcess: ?*anyopaque, lpExitCode: *u32) callconv(.winapi) c_int;
     extern "kernel32" fn GetLastError() callconv(.winapi) u32;
@@ -131,6 +155,24 @@ pub fn isPidAlive(pid: u32) bool {
     }
 }
 
+fn terminateSupervisedPid(pid: u32) void {
+    if (pid == 0) return;
+    if (comptime builtin.os.tag == .windows) {
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        if (win_k32.OpenProcess(PROCESS_TERMINATE, 0, pid)) |handle| {
+            defer _ = win_k32.CloseHandle(handle);
+            _ = win_k32.TerminateProcess(handle, 1);
+        }
+    } else {
+        _ = posix_c.kill(@intCast(pid), 15); // SIGTERM
+        time.sleepMs(500);
+        if (isPidAlive(pid)) {
+            _ = posix_c.kill(@intCast(pid), 9); // SIGKILL
+            time.sleepMs(200);
+        }
+    }
+}
+
 pub fn writePidFile(allocator: std.mem.Allocator, data_dir: []const u8, pid: u32) void {
     _ = allocator;
     var path_buf: [1024]u8 = undefined;
@@ -187,19 +229,15 @@ pub fn deletePidFile(data_dir: []const u8) void {
 }
 
 pub fn isProcessAdoptable(allocator: std.mem.Allocator, b_conf: config.BrowserConfig) bool {
-    // 1. Port must be actively responding with CDP /json/version
     if (!isBrowserHealthy(allocator, b_conf.target_host, b_conf.target_port)) {
         return false;
     }
 
-    // 2. Resolve profile data dir
     const resolved_dir = resolveUserDataDir(allocator, b_conf.user_data_dir) catch return false;
     defer allocator.free(resolved_dir);
 
-    // 3. Verify ownership: must have a cdp-sup.pid file pointing to a currently living process
+    // Ownership anchor: must have a cdp-sup.pid file pointing to a currently living process
     const pid = readPidFile(allocator, resolved_dir) orelse {
-        // No pid file: this browser was NOT started by cdp-sup (e.g. user personal browser).
-        // Safety invariant: NEVER adopt unmanaged or manually started personal browsers.
         std.log.info("[LAUNCHER] Browser on port {d} is running without cdp-sup.pid anchor; will NOT be adopted (unmanaged)", .{b_conf.target_port});
         return false;
     };
@@ -208,7 +246,6 @@ pub fn isProcessAdoptable(allocator: std.mem.Allocator, b_conf: config.BrowserCo
         return true;
     }
 
-    // Stale PID file: PID is dead on OS
     std.log.warn("[LAUNCHER] Found stale cdp-sup.pid ({d}) for {s}; cleaning up", .{ pid, b_conf.name });
     deletePidFile(resolved_dir);
     return false;
@@ -226,17 +263,22 @@ pub fn isBrowserHealthy(allocator: std.mem.Allocator, host: []const u8, port: u1
     return resp.status_code == 200;
 }
 
+fn hasFlagPrefix(args: []const []const u8, prefix: []const u8) bool {
+    for (args) |a| {
+        if (std.mem.startsWith(u8, a, prefix)) return true;
+    }
+    return false;
+}
+
 pub fn launchBrowser(
     allocator: std.mem.Allocator,
     b_conf: config.BrowserConfig,
     s_engine: ?*script.ScriptEngine,
     is_restart: bool,
 ) !void {
-    // 1. Resolve user_data_dir to an absolute path (supporting relative paths)
     const resolved_data_dir = try resolveUserDataDir(allocator, b_conf.user_data_dir);
     defer allocator.free(resolved_data_dir);
 
-    // 2. Query QuickJS on_launch hook if script_engine is provided
     var launch_res: script.LaunchResult = .{};
     if (s_engine) |se| {
         launch_res = se.evalLaunch(allocator, b_conf.name, b_conf.target_port, resolved_data_dir, is_restart) catch |err| blk: {
@@ -246,24 +288,18 @@ pub fn launchBrowser(
     }
     defer launch_res.deinit(allocator);
 
-    // 3. Resolve executable path:
-    // Priority: Explicit config.json > QuickJS on_launch hook
     var exe_path: []const u8 = b_conf.executable;
-
     if (!std.mem.eql(u8, exe_path, "auto") and exe_path.len > 0) {
-        // User explicitly specified binary path in config.json
+        // Explicit path configured
     } else if (launch_res.executable) |hook_exe| {
-        // QuickJS on_launch hook dynamically found/specified binary
         exe_path = hook_exe;
     } else {
         std.log.err("[LAUNCHER] Could not resolve executable for browser '{s}'. Return it from init_browser() in config.js or set in config.json", .{b_conf.name});
         return error.ExecutableNotFound;
     }
 
-    // Determine final user_data_dir (can be overridden by on_launch)
     const final_data_dir = if (launch_res.user_data_dir) |dir| dir else resolved_data_dir;
 
-    // Prepare argument list
     var port_buf: [32]u8 = undefined;
     const port_arg = try std.fmt.bufPrint(&port_buf, "--remote-debugging-port={d}", .{b_conf.target_port});
 
@@ -279,7 +315,6 @@ pub fn launchBrowser(
     try argv.append(allocator, "--remote-allow-origins=*");
     try argv.append(allocator, data_dir_arg);
 
-    // Append flags from on_launch hook (if any)
     if (launch_res.flags.len > 0) {
         for (launch_res.flags) |flag| {
             try argv.append(allocator, flag);
@@ -291,6 +326,19 @@ pub fn launchBrowser(
 
     for (b_conf.extra_args) |arg| {
         try argv.append(allocator, arg);
+    }
+
+    // Prevent session-crashed bubbles and background renderer throttling/discarding
+    const managed_defaults = [_]struct { prefix: []const u8, flag: []const u8 }{
+        .{ .prefix = "--disable-session-crashed-bubble", .flag = "--disable-session-crashed-bubble" },
+        .{ .prefix = "--disable-backgrounding-occluded-windows", .flag = "--disable-backgrounding-occluded-windows" },
+        .{ .prefix = "--disable-renderer-backgrounding", .flag = "--disable-renderer-backgrounding" },
+        .{ .prefix = "--disable-features=", .flag = "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling" },
+    };
+    for (managed_defaults) |d| {
+        if (!hasFlagPrefix(argv.items, d.prefix)) {
+            try argv.append(allocator, d.flag);
+        }
     }
 
     try argv.append(allocator, "about:blank");
@@ -308,7 +356,7 @@ pub fn launchBrowser(
             try cmdline.appendSlice(allocator, arg);
             if (needs_quotes) try cmdline.append(allocator, '"');
         }
-        try cmdline.append(allocator, 0); // null terminator
+        try cmdline.append(allocator, 0);
 
         var si = win_k32.STARTUPINFOA{};
         si.cb = @sizeOf(win_k32.STARTUPINFOA);
@@ -333,7 +381,7 @@ pub fn launchBrowser(
             std.log.info("[LAUNCHER] Spawned process with CREATE_BREAKAWAY_FROM_JOB", .{});
         } else {
             const err_code = win_k32.GetLastError();
-            if (err_code == 5) { // ERROR_ACCESS_DENIED
+            if (err_code == 5) {
                 std.log.warn("[LAUNCHER] Parent Job Object denies breakaway (code 5); spawning with DETACHED_PROCESS only", .{});
                 success = win_k32.CreateProcessA(
                     null,
@@ -391,6 +439,11 @@ pub fn ensureRunning(
     s_engine: ?*script.ScriptEngine,
     is_restart: bool,
 ) !void {
+    // Single-flight launch lock per target port to prevent concurrent spawn stampedes
+    const port_mutex = acquirePortMutex(b_conf.target_port);
+    port_mutex.lock();
+    defer port_mutex.unlock();
+
     if (isBrowserHealthy(allocator, b_conf.target_host, b_conf.target_port)) {
         if (isProcessAdoptable(allocator, b_conf)) {
             return;
@@ -402,7 +455,6 @@ pub fn ensureRunning(
 
     try launchBrowser(allocator, b_conf, s_engine, is_restart);
 
-    // Wait up to 5 seconds for port to begin responding
     var attempts: usize = 0;
     while (attempts < 25) : (attempts += 1) {
         time.sleepMs(200);
@@ -417,73 +469,90 @@ pub fn ensureRunning(
 
 pub fn stopBrowser(allocator: std.mem.Allocator, b_conf: config.BrowserConfig) bool {
     if (!isBrowserHealthy(allocator, b_conf.target_host, b_conf.target_port)) {
-        return true; // Already stopped
+        return true;
     }
 
-    // 1. Fetch /json/version to extract the webSocketDebuggerUrl path
-    var resp = http.get(allocator, b_conf.target_host, b_conf.target_port, "/json/version") catch return false;
-    defer resp.deinit();
-
-    if (resp.status_code != 200 or resp.body.len == 0) return false;
-
-    const search_key = "/devtools/browser/";
-    const key_pos = std.mem.indexOf(u8, resp.body, search_key) orelse return false;
-
-    var path_end: usize = key_pos + search_key.len;
-    while (path_end < resp.body.len and resp.body[path_end] != '"' and resp.body[path_end] != ' ' and resp.body[path_end] != '\r' and resp.body[path_end] != '\n') : (path_end += 1) {}
-    const ws_path = resp.body[key_pos..path_end];
-
-    // 2. Connect to upstream browser CDP port
-    const ip = net_util.parseIpv4(b_conf.target_host);
-    const fd = net_util.connectTcp(ip, b_conf.target_port) catch return false;
-    defer net_util.closeSocket(fd);
-
-    net_util.setBlocking(fd);
-
-    // 3. Send WebSocket upgrade handshake
-    var req_buf: [512]u8 = undefined;
-    const req = std.fmt.bufPrint(&req_buf,
-        "GET {s} HTTP/1.1\r\n" ++
-        "Host: 127.0.0.1:{d}\r\n" ++
-        "Upgrade: websocket\r\n" ++
-        "Connection: Upgrade\r\n" ++
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
-        "Sec-WebSocket-Version: 13\r\n\r\n",
-        .{ ws_path, b_conf.target_port },
-    ) catch return false;
-
-    if (!net_util.sendSocket(fd, req)) return false;
-
-    // 4. Read HTTP 101 Switching Protocols response
-    var res_buf: [512]u8 = undefined;
-    const bytes_read = net_util.recvSocket(fd, &res_buf);
-    if (bytes_read <= 0 or std.mem.indexOf(u8, res_buf[0..@intCast(bytes_read)], "101") == null) {
+    // Ownership invariant: never stop a browser process without a valid cdp-sup.pid anchor
+    if (!isProcessAdoptable(allocator, b_conf)) {
+        std.log.warn("[LAUNCHER] Refusing to stop unmanaged browser on port {d} ({s})", .{ b_conf.target_port, b_conf.name });
         return false;
     }
 
-    // 5. Send masked WebSocket frame for {"id":9999,"method":"Browser.close"}
-    const payload = "{\"id\":9999,\"method\":\"Browser.close\"}";
-    const mask = [4]u8{ 0x3a, 0x7b, 0x1f, 0x92 };
-    var frame: [2 + 4 + payload.len]u8 = undefined;
-    frame[0] = 0x81; // FIN + text
-    frame[1] = 0x80 | @as(u8, payload.len); // Masked + payload len
-    @memcpy(frame[2..6], &mask);
-    for (payload, 0..) |b, i| {
-        frame[6 + i] = b ^ mask[i % 4];
+    const resolved_dir = resolveUserDataDir(allocator, b_conf.user_data_dir) catch null;
+    defer if (resolved_dir) |d| allocator.free(d);
+    const tracked_pid: ?u32 = if (resolved_dir) |d| readPidFile(allocator, d) else null;
+
+    var graceful_sent = false;
+    if (http.get(allocator, b_conf.target_host, b_conf.target_port, "/json/version") catch null) |resp_val| {
+        var resp = resp_val;
+        defer resp.deinit();
+
+        const search_key = "/devtools/browser/";
+        if (resp.status_code == 200) {
+            if (std.mem.indexOf(u8, resp.body, search_key)) |key_pos| {
+                var path_end: usize = key_pos + search_key.len;
+                while (path_end < resp.body.len and resp.body[path_end] != '"' and resp.body[path_end] != ' ' and resp.body[path_end] != '\r' and resp.body[path_end] != '\n') : (path_end += 1) {}
+                const ws_path = resp.body[key_pos..path_end];
+
+                const ip = net_util.parseIpv4(b_conf.target_host);
+                if (net_util.connectTcp(ip, b_conf.target_port) catch null) |fd| {
+                    defer net_util.closeSocket(fd);
+                    net_util.setBlocking(fd);
+                    net_util.setSocketTimeouts(fd, 2000);
+
+                    var req_buf: [512]u8 = undefined;
+                    if (std.fmt.bufPrint(&req_buf,
+                        "GET {s} HTTP/1.1\r\n" ++
+                        "Host: 127.0.0.1:{d}\r\n" ++
+                        "Upgrade: websocket\r\n" ++
+                        "Connection: Upgrade\r\n" ++
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+                        "Sec-WebSocket-Version: 13\r\n\r\n",
+                        .{ ws_path, b_conf.target_port },
+                    ) catch null) |req| {
+                        if (net_util.sendSocket(fd, req)) {
+                            var res_buf: [512]u8 = undefined;
+                            const bytes_read = net_util.recvSocket(fd, &res_buf);
+                            if (bytes_read > 0 and std.mem.indexOf(u8, res_buf[0..@intCast(bytes_read)], "101") != null) {
+                                const payload = "{\"id\":9999,\"method\":\"Browser.close\"}";
+                                const mask = [4]u8{ 0x3a, 0x7b, 0x1f, 0x92 };
+                                var frame: [2 + 4 + payload.len]u8 = undefined;
+                                frame[0] = 0x81;
+                                frame[1] = 0x80 | @as(u8, payload.len);
+                                @memcpy(frame[2..6], &mask);
+                                for (payload, 0..) |b, i| {
+                                    frame[6 + i] = b ^ mask[i % 4];
+                                }
+                                graceful_sent = net_util.sendSocket(fd, &frame);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    if (!net_util.sendSocket(fd, &frame)) return false;
+    if (graceful_sent) {
+        var attempts: usize = 0;
+        while (attempts < 20) : (attempts += 1) {
+            time.sleepMs(100);
+            if (!isBrowserHealthy(allocator, b_conf.target_host, b_conf.target_port)) {
+                std.log.info("[LAUNCHER] Browser '{s}' (port {d}) stopped successfully via Browser.close", .{ b_conf.name, b_conf.target_port });
+                if (resolved_dir) |d| deletePidFile(d);
+                return true;
+            }
+        }
+    }
 
-    // 6. Wait up to 2 seconds for browser process to terminate
-    var attempts: usize = 0;
-    while (attempts < 20) : (attempts += 1) {
-        time.sleepMs(100);
+    // Fallback: terminate only the tracked supervised PID from cdp-sup.pid
+    if (tracked_pid) |pid| {
+        if (isPidAlive(pid)) {
+            std.log.warn("[LAUNCHER] Graceful Browser.close did not exit '{s}' (PID {d}); terminating tracked PID", .{ b_conf.name, pid });
+            terminateSupervisedPid(pid);
+            time.sleepMs(300);
+        }
+        if (resolved_dir) |d| deletePidFile(d);
         if (!isBrowserHealthy(allocator, b_conf.target_host, b_conf.target_port)) {
-            std.log.info("[LAUNCHER] Browser '{s}' (port {d}) stopped successfully via Browser.close", .{ b_conf.name, b_conf.target_port });
-            if (resolveUserDataDir(allocator, b_conf.user_data_dir)) |dir| {
-                defer allocator.free(dir);
-                deletePidFile(dir);
-            } else |_| {}
             return true;
         }
     }

@@ -8,11 +8,32 @@ const http = @import("http.zig");
 const script = @import("script.zig");
 const bridge = @import("bridge.zig");
 const main = @import("main.zig");
+const sync = @import("sync.zig");
 const time = @import("time.zig");
 const net_util = @import("net_util.zig");
 
+pub const MAX_GUID_ENTRIES: usize = 4096;
+
+pub const VersionPayload = struct {
+    webSocketDebuggerUrl: []const u8 = "",
+};
+
+pub const NewTargetPayload = struct {
+    id: []const u8 = "",
+    webSocketDebuggerUrl: []const u8 = "",
+};
+
+fn extractGuidFromWsUrl(ws_url: []const u8, prefix: []const u8) ?[]const u8 {
+    const idx = std.mem.indexOf(u8, ws_url, prefix) orelse return null;
+    const s_idx = idx + prefix.len;
+    var end = s_idx;
+    while (end < ws_url.len and ws_url[end] != '?' and ws_url[end] != '/' and ws_url[end] != '"') : (end += 1) {}
+    if (end > s_idx) return ws_url[s_idx..end];
+    return null;
+}
+
 pub const GuidMap = struct {
-    mutex: script.Mutex = .{},
+    mutex: sync.Mutex = .{},
     map: std.StringHashMap(u16),
 
     pub fn init(allocator: std.mem.Allocator) GuidMap {
@@ -29,13 +50,32 @@ pub const GuidMap = struct {
         self.map.deinit();
     }
 
+    pub fn count(self: *GuidMap) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.map.count();
+    }
+
     pub fn put(self: *GuidMap, guid: []const u8, port: u16, allocator: std.mem.Allocator) !void {
+        if (guid.len == 0) return;
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        if (self.map.contains(guid)) return;
+        if (self.map.getPtr(guid)) |existing_port| {
+            existing_port.* = port;
+            return;
+        }
+
+        if (self.map.count() >= MAX_GUID_ENTRIES) {
+            var it = self.map.iterator();
+            while (it.next()) |entry| {
+                allocator.free(entry.key_ptr.*);
+            }
+            self.map.clearRetainingCapacity();
+        }
 
         const key = try allocator.dupe(u8, guid);
+        errdefer allocator.free(key);
         try self.map.put(key, port);
     }
 
@@ -43,6 +83,27 @@ pub const GuidMap = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         return self.map.get(guid);
+    }
+
+    pub fn prunePort(self: *GuidMap, port: u16, allocator: std.mem.Allocator) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var to_remove = std.ArrayList([]const u8).empty;
+        defer to_remove.deinit(allocator);
+
+        var it = self.map.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.* == port) {
+                to_remove.append(allocator, entry.key_ptr.*) catch continue;
+            }
+        }
+
+        for (to_remove.items) |k| {
+            if (self.map.fetchRemove(k)) |kv| {
+                allocator.free(kv.key);
+            }
+        }
     }
 };
 
@@ -78,6 +139,7 @@ pub const StatusServer = struct {
     }
 
     pub fn deinit(self: *StatusServer) void {
+        self.running.store(false, .release);
         self.guid_map.deinit(self.allocator);
     }
 
@@ -168,28 +230,19 @@ pub const StatusServer = struct {
     }
 
     fn recordUsage(self: *StatusServer, port: u16) void {
-        for (self.reaper_service.statuses) |*st| {
-            if (st.target_port == port) {
-                st.last_active_time = time.getTimestamp();
-                st.request_count += 1;
-                break;
-            }
+        self.reaper_service.recordUsage(port);
+        if (self.watchdog_service) |wd| {
+            wd.setBrowserDesired(port, true);
         }
     }
 
     fn recordError(self: *StatusServer, port: u16) void {
-        for (self.reaper_service.statuses) |*st| {
-            if (st.target_port == port) {
-                st.error_count += 1;
-                break;
-            }
-        }
+        self.reaper_service.recordError(port);
     }
 
-    fn selectBrowser(self: *StatusServer, domain_hint: ?[]const u8) ?u16 {
-        // Collect browser metrics for the script
-        var metrics = std.ArrayList(script.BrowserMetric).empty;
-        defer metrics.deinit(self.allocator);
+    fn collectMetrics(self: *StatusServer, metrics: *std.ArrayList(script.BrowserMetric)) void {
+        self.reaper_service.mutex.lock();
+        defer self.reaper_service.mutex.unlock();
 
         for (self.reaper_service.statuses) |*st| {
             const in_cooldown = if (self.watchdog_service) |wd| wd.isBrowserInCooldown(st.target_port) else false;
@@ -205,8 +258,13 @@ pub const StatusServer = struct {
                 .error_count = st.error_count,
             }) catch {};
         }
+    }
 
-        // Call script route hook
+    fn selectBrowser(self: *StatusServer, domain_hint: ?[]const u8) ?u16 {
+        var metrics = std.ArrayList(script.BrowserMetric).empty;
+        defer metrics.deinit(self.allocator);
+        self.collectMetrics(&metrics);
+
         const decision = self.script_engine.evalRoute(.{
             .status = .new,
             .request = .{
@@ -226,14 +284,15 @@ pub const StatusServer = struct {
 
             self.recordError(port);
             var failed_name: []const u8 = "unknown";
-            // In lazy mode or when browser was not started, trigger on-demand launch
             for (self.cfg.browsers, 0..) |b, i| {
                 if (b.target_port == port and b.enabled) {
                     failed_name = b.name;
                     if (!in_cooldown) {
                         launcher.ensureRunning(self.allocator, b, self.script_engine, false) catch {};
                         if (launcher.isBrowserHealthy(self.allocator, "127.0.0.1", port)) {
+                            self.reaper_service.mutex.lock();
                             self.reaper_service.statuses[i].is_healthy = true;
+                            self.reaper_service.mutex.unlock();
                             self.recordUsage(port);
                             return port;
                         }
@@ -244,7 +303,6 @@ pub const StatusServer = struct {
 
             std.log.warn("[GATEWAY] Browser '{s}' (port {d}) is down or cooling down! Running failover hook...", .{ failed_name, port });
 
-            // Run failover hook
             const failover_decision = self.script_engine.evalRoute(.{
                 .status = .failover,
                 .failed_browser_name = failed_name,
@@ -266,12 +324,13 @@ pub const StatusServer = struct {
             }
         }
 
-        // Strategy fallback: least loaded healthy browser not in cooldown, breaking ties by most recently active
+        // Strategy fallback: least loaded healthy browser not in cooldown
         var best_port: ?u16 = null;
         var best_idx: ?usize = null;
         var min_tabs: usize = std.math.maxInt(usize);
         var max_last_active: i64 = -1;
 
+        self.reaper_service.mutex.lock();
         for (self.reaper_service.statuses, 0..) |*st, i| {
             const in_cooldown = if (self.watchdog_service) |wd| wd.isBrowserInCooldown(st.target_port) else false;
             if (st.is_healthy and !in_cooldown) {
@@ -283,6 +342,7 @@ pub const StatusServer = struct {
                 }
             }
         }
+        self.reaper_service.mutex.unlock();
 
         if (best_port) |p| {
             if (launcher.isBrowserHealthy(self.allocator, "127.0.0.1", p)) {
@@ -290,13 +350,11 @@ pub const StatusServer = struct {
                 return p;
             }
             if (best_idx) |idx| {
-                self.reaper_service.statuses[idx].is_healthy = false;
-                self.reaper_service.statuses[idx].tab_count = 0;
-                self.reaper_service.statuses[idx].non_blank_tab_count = 0;
+                self.reaper_service.markStopped(idx);
             }
         }
 
-        // If none currently healthy, trigger launch on first enabled browser not in cooldown
+        // Launch first enabled browser not in cooldown
         for (self.cfg.browsers, 0..) |b, i| {
             if (b.enabled) {
                 const in_cooldown = if (self.watchdog_service) |wd| wd.isBrowserInCooldown(b.target_port) else false;
@@ -304,7 +362,9 @@ pub const StatusServer = struct {
 
                 launcher.ensureRunning(self.allocator, b, self.script_engine, false) catch {};
                 if (launcher.isBrowserHealthy(self.allocator, b.target_host, b.target_port)) {
+                    self.reaper_service.mutex.lock();
                     self.reaper_service.statuses[i].is_healthy = true;
+                    self.reaper_service.mutex.unlock();
                     self.recordUsage(b.target_port);
                     return b.target_port;
                 }
@@ -330,8 +390,37 @@ pub const StatusServer = struct {
         return null;
     }
 
+    fn resolvePublicHost(self: *StatusServer, req: *httpz.Request, host_buf: *[128]u8) []const u8 {
+        if (req.header("host")) |h| {
+            return h;
+        } else if (!std.mem.eql(u8, self.cfg.lan_ip, "0.0.0.0") and self.cfg.lan_ip.len > 0) {
+            return std.fmt.bufPrint(host_buf, "{s}:{d}", .{ self.cfg.lan_ip, self.cfg.status_port }) catch "127.0.0.1:9220";
+        } else {
+            return std.fmt.bufPrint(host_buf, "127.0.0.1:{d}", .{self.cfg.status_port}) catch "127.0.0.1:9220";
+        }
+    }
+
+    fn indexPageTargetsFromList(self: *StatusServer, list_body: []const u8, target_port: u16) ?[]u8 {
+        const parsed = std.json.parseFromSlice([]reaper.TargetItem, self.allocator, list_body, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        }) catch return null;
+        defer parsed.deinit();
+
+        var first_page_id: ?[]u8 = null;
+        for (parsed.value) |t| {
+            if (std.mem.eql(u8, t.type, "page") and t.id.len > 0) {
+                self.guid_map.put(t.id, target_port, self.allocator) catch {};
+                if (first_page_id == null) {
+                    first_page_id = self.allocator.dupe(u8, t.id) catch null;
+                }
+            }
+        }
+        return first_page_id;
+    }
+
     fn handleJsonVersion(self: *StatusServer, req: *httpz.Request, res: *httpz.Response) !void {
-        std.log.info("[GATEWAY-HTTP] GET /json/version (host: {?s})", .{req.header("host")});
+        std.log.info("[GATEWAY-HTTP] GET {s} (host: {?s})", .{ req.url.raw, req.header("host") });
         var domain_hint: ?[]const u8 = null;
         if (req.query() catch null) |query| {
             domain_hint = query.get("domain") orelse query.get("session");
@@ -360,31 +449,23 @@ pub const StatusServer = struct {
             return;
         }
 
-        // Extract GUID from webSocketDebuggerUrl
-        if (std.mem.indexOf(u8, upstream_resp.body, "/devtools/browser/")) |idx| {
-            const s_idx = idx + 18;
-            if (std.mem.indexOfPos(u8, upstream_resp.body, s_idx, "\"")) |end| {
-                const guid = upstream_resp.body[s_idx..end];
+        // Index browser GUID via JSON parser
+        if (std.json.parseFromSlice(VersionPayload, self.allocator, upstream_resp.body, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        }) catch null) |vp| {
+            defer vp.deinit();
+            if (extractGuidFromWsUrl(vp.value.webSocketDebuggerUrl, "/devtools/browser/")) |guid| {
                 try self.guid_map.put(guid, target_port, self.allocator);
             }
         }
 
-        // Determine public host to use in webSocketDebuggerUrl
         var host_buf: [128]u8 = undefined;
-        var public_host: []const u8 = undefined;
-        if (req.header("host")) |h| {
-            public_host = h;
-        } else if (!std.mem.eql(u8, self.cfg.lan_ip, "0.0.0.0") and self.cfg.lan_ip.len > 0) {
-            public_host = std.fmt.bufPrint(&host_buf, "{s}:{d}", .{ self.cfg.lan_ip, self.cfg.status_port }) catch "127.0.0.1:9220";
-        } else {
-            public_host = std.fmt.bufPrint(&host_buf, "127.0.0.1:{d}", .{ self.cfg.status_port }) catch "127.0.0.1:9220";
-        }
+        const public_host = self.resolvePublicHost(req, &host_buf);
 
-        // Client negotiation: Playwright/Puppeteer require browser targets.
-        // Direct browser agents (Hermes, Lightpanda, Python CDP scripts) require page targets for Runtime.evaluate/DOM.
         const ua = req.header("user-agent") orelse "";
-        var is_browser_manager = std.mem.startsWith(u8, ua, "Playwright") or 
-                                 std.mem.startsWith(u8, ua, "Puppeteer");
+        var is_browser_manager = std.mem.startsWith(u8, ua, "Playwright") or
+            std.mem.startsWith(u8, ua, "Puppeteer");
         if (req.query() catch null) |query| {
             if (query.get("target")) |t| {
                 if (std.mem.eql(u8, t, "browser")) is_browser_manager = true;
@@ -392,41 +473,36 @@ pub const StatusServer = struct {
             }
         }
 
-        var active_page_id: ?[]const u8 = null;
-        var owned_new_id: ?[]u8 = null;
-        defer if (owned_new_id) |nid| self.allocator.free(nid);
-        var list_resp_opt: ?http.HttpResponse = null;
-        defer if (list_resp_opt) |*lr| lr.deinit();
+        var owned_page_id: ?[]u8 = null;
+        defer if (owned_page_id) |pid| self.allocator.free(pid);
 
         if (!is_browser_manager) {
             if (http.get(self.allocator, "127.0.0.1", target_port, "/json/list") catch null) |lr| {
-                list_resp_opt = lr;
-                var pos: usize = 0;
-                while (std.mem.indexOfPos(u8, lr.body, pos, "\"type\": \"page\"")) |p_idx| {
-                    const window_start = if (p_idx > 300) p_idx - 300 else 0;
-                    if (std.mem.indexOfPos(u8, lr.body, window_start, "\"id\": \"")) |id_idx| {
-                        const s_idx = id_idx + 7;
-                        if (std.mem.indexOfPos(u8, lr.body, s_idx, "\"")) |end| {
-                            active_page_id = lr.body[s_idx..end];
-                            try self.guid_map.put(active_page_id.?, target_port, self.allocator);
-                            break;
-                        }
-                    }
-                    pos = p_idx + 14;
+                var lr_copy = lr;
+                defer lr_copy.deinit();
+                if (lr_copy.status_code == 200) {
+                    owned_page_id = self.indexPageTargetsFromList(lr_copy.body, target_port);
                 }
             }
 
-            if (active_page_id == null) {
-                if (http.request(self.allocator, "127.0.0.1", target_port, .PUT, "/json/new") catch null) |new_resp| {
-                    var nr = new_resp;
-                    defer nr.deinit();
-                    if (std.mem.indexOf(u8, nr.body, "/devtools/page/")) |idx| {
-                        const s_idx = idx + 15;
-                        if (std.mem.indexOfPos(u8, nr.body, s_idx, "\"")) |end| {
-                            const new_id = try self.allocator.dupe(u8, nr.body[s_idx..end]);
-                            owned_new_id = new_id;
-                            try self.guid_map.put(new_id, target_port, self.allocator);
-                            active_page_id = new_id;
+            if (owned_page_id == null) {
+                if (http.request(self.allocator, "127.0.0.1", target_port, .PUT, "/json/new?about:blank") catch null) |nr| {
+                    var nr_copy = nr;
+                    defer nr_copy.deinit();
+                    if (nr_copy.status_code == 200) {
+                        if (std.json.parseFromSlice(NewTargetPayload, self.allocator, nr_copy.body, .{
+                            .ignore_unknown_fields = true,
+                            .allocate = .alloc_always,
+                        }) catch null) |np| {
+                            defer np.deinit();
+                            const page_id = if (np.value.id.len > 0)
+                                np.value.id
+                            else
+                                extractGuidFromWsUrl(np.value.webSocketDebuggerUrl, "/devtools/page/") orelse "";
+                            if (page_id.len > 0) {
+                                try self.guid_map.put(page_id, target_port, self.allocator);
+                                owned_page_id = try self.allocator.dupe(u8, page_id);
+                            }
                         }
                     }
                 }
@@ -437,17 +513,17 @@ pub const StatusServer = struct {
         var page_body_opt: ?[]const u8 = null;
         defer if (page_body_opt) |pb| self.allocator.free(pb);
 
-        if (active_page_id) |pid| {
+        if (owned_page_id) |pid| {
             if (std.mem.indexOf(u8, upstream_resp.body, "/devtools/browser/")) |b_idx| {
                 if (std.mem.indexOfPos(u8, upstream_resp.body, b_idx, "\"")) |b_end| {
                     var pb_list = std.ArrayList(u8).empty;
+                    defer pb_list.deinit(self.allocator);
                     try pb_list.appendSlice(self.allocator, upstream_resp.body[0..b_idx]);
                     try pb_list.appendSlice(self.allocator, "/devtools/page/");
                     try pb_list.appendSlice(self.allocator, pid);
                     try pb_list.appendSlice(self.allocator, upstream_resp.body[b_end..]);
                     page_body_opt = try self.allocator.dupe(u8, pb_list.items);
                     body_to_rewrite = page_body_opt.?;
-                    pb_list.deinit(self.allocator);
                 }
             }
         }
@@ -471,7 +547,7 @@ pub const StatusServer = struct {
         };
 
         var upstream_resp = http.get(self.allocator, "127.0.0.1", target_port, "/json/list") catch |err| {
-            std.log.warn("[GATEWAY] Error querying backend 127.0.0.1:{d}: {any}", .{ target_port, err });
+            std.log.warn("[GATEWAY] Error querying backend list 127.0.0.1:{d}: {any}", .{ target_port, err });
             res.status = 502;
             res.content_type = .TEXT;
             res.body = "Target browser not responding";
@@ -479,27 +555,14 @@ pub const StatusServer = struct {
         };
         defer upstream_resp.deinit();
 
-        // Index page GUIDs
-        var pos: usize = 0;
-        while (std.mem.indexOfPos(u8, upstream_resp.body, pos, "/devtools/page/")) |idx| {
-            const s_idx = idx + 15;
-            if (std.mem.indexOfPos(u8, upstream_resp.body, s_idx, "\"")) |end| {
-                const page_id = upstream_resp.body[s_idx..end];
-                try self.guid_map.put(page_id, target_port, self.allocator);
-                pos = end;
-            } else break;
+        if (upstream_resp.status_code == 200) {
+            if (self.indexPageTargetsFromList(upstream_resp.body, target_port)) |pid| {
+                self.allocator.free(pid);
+            }
         }
 
-        // Determine public host to use in webSocketDebuggerUrl
         var host_buf: [128]u8 = undefined;
-        var public_host: []const u8 = undefined;
-        if (req.header("host")) |h| {
-            public_host = h;
-        } else if (!std.mem.eql(u8, self.cfg.lan_ip, "0.0.0.0") and self.cfg.lan_ip.len > 0) {
-            public_host = std.fmt.bufPrint(&host_buf, "{s}:{d}", .{ self.cfg.lan_ip, self.cfg.status_port }) catch "127.0.0.1:9220";
-        } else {
-            public_host = std.fmt.bufPrint(&host_buf, "127.0.0.1:{d}", .{ self.cfg.status_port }) catch "127.0.0.1:9220";
-        }
+        const public_host = self.resolvePublicHost(req, &host_buf);
 
         const modified = try rewriteWebSocketUrls(self.allocator, upstream_resp.body, target_port, public_host);
         defer self.allocator.free(modified);
@@ -525,7 +588,6 @@ pub const StatusServer = struct {
             full_path = try std.fmt.bufPrint(&path_buf, "{s}", .{req.url.raw});
         }
 
-        // DevTools protocol requires PUT for /json/new
         var upstream_resp = http.request(self.allocator, "127.0.0.1", target_port, .PUT, full_path) catch |err| {
             std.log.warn("[GATEWAY] Error creating new tab on backend 127.0.0.1:{d}: {any}", .{ target_port, err });
             res.status = 502;
@@ -535,24 +597,24 @@ pub const StatusServer = struct {
         };
         defer upstream_resp.deinit();
 
-        // Index newly created page GUID into guid_map
-        if (std.mem.indexOf(u8, upstream_resp.body, "/devtools/page/")) |idx| {
-            const s_idx = idx + 15;
-            if (std.mem.indexOfPos(u8, upstream_resp.body, s_idx, "\"")) |end| {
-                const page_id = upstream_resp.body[s_idx..end];
-                try self.guid_map.put(page_id, target_port, self.allocator);
+        if (upstream_resp.status_code == 200) {
+            if (std.json.parseFromSlice(NewTargetPayload, self.allocator, upstream_resp.body, .{
+                .ignore_unknown_fields = true,
+                .allocate = .alloc_always,
+            }) catch null) |np| {
+                defer np.deinit();
+                const page_id = if (np.value.id.len > 0)
+                    np.value.id
+                else
+                    extractGuidFromWsUrl(np.value.webSocketDebuggerUrl, "/devtools/page/") orelse "";
+                if (page_id.len > 0) {
+                    try self.guid_map.put(page_id, target_port, self.allocator);
+                }
             }
         }
 
         var host_buf: [128]u8 = undefined;
-        var public_host: []const u8 = undefined;
-        if (req.header("host")) |h| {
-            public_host = h;
-        } else if (!std.mem.eql(u8, self.cfg.lan_ip, "0.0.0.0") and self.cfg.lan_ip.len > 0) {
-            public_host = std.fmt.bufPrint(&host_buf, "{s}:{d}", .{ self.cfg.lan_ip, self.cfg.status_port }) catch "127.0.0.1:9220";
-        } else {
-            public_host = std.fmt.bufPrint(&host_buf, "127.0.0.1:{d}", .{ self.cfg.status_port }) catch "127.0.0.1:9220";
-        }
+        const public_host = self.resolvePublicHost(req, &host_buf);
 
         const modified = try rewriteWebSocketUrls(self.allocator, upstream_resp.body, target_port, public_host);
         defer self.allocator.free(modified);
@@ -743,31 +805,35 @@ pub const StatusServer = struct {
         }
         std.log.info("[GATEWAY-WS] Connecting WS for id='{s}', url='{s}', routing to upstream port {d}", .{ id, req.url.path, target_port });
 
-        // Disown socket connection from httpz event loop
+        self.recordUsage(target_port);
+
+        // Connect to upstream target browser before disowning HTTP response socket
+        const target_fd = net_util.connectTcp(.{ 127, 0, 0, 1 }, target_port) catch |err| {
+            std.log.warn("[GATEWAY-WS] Failed to connect upstream 127.0.0.1:{d}: {any}", .{ target_port, err });
+            res.status = 502;
+            res.body = "Target browser not responding";
+            return;
+        };
+        var handed_off = false;
+        defer if (!handed_off) closeSocket(target_fd);
+
         try res.conn.blockingMode();
         try res.disown();
         const client_fd = res.conn.stream.socket.handle;
-        var handed_off = false;
         defer if (!handed_off) closeSocket(client_fd);
 
-        if (@import("builtin").os.tag == .windows) {
-            const timeout_ms: u32 = 0;
-            _ = win_ws2.setsockopt(client_fd, win_ws2.SOL_SOCKET, win_ws2.SO_RCVTIMEO, @ptrCast(&timeout_ms), @sizeOf(u32));
-            _ = win_ws2.setsockopt(client_fd, win_ws2.SOL_SOCKET, win_ws2.SO_SNDTIMEO, @ptrCast(&timeout_ms), @sizeOf(u32));
-        }
-
-        // Connect to upstream target browser
-        const target_fd = net_util.connectTcp(.{ 127, 0, 0, 1 }, target_port) catch |err| {
-            std.log.warn("[GATEWAY-WS] Failed to connect upstream 127.0.0.1:{d}: {any}", .{ target_port, err });
-            return;
-        };
-        defer if (!handed_off) closeSocket(target_fd);
-
         setBlocking(client_fd);
+        net_util.setSocketTimeouts(client_fd, 0);
 
         const ua = req.header("user-agent") orelse "";
-        const is_browser_manager = std.mem.startsWith(u8, ua, "Playwright") or 
-                                   std.mem.startsWith(u8, ua, "Puppeteer");
+        var is_browser_manager = std.mem.startsWith(u8, ua, "Playwright") or
+            std.mem.startsWith(u8, ua, "Puppeteer");
+        if (req.query() catch null) |query| {
+            if (query.get("target")) |t| {
+                if (std.mem.eql(u8, t, "browser")) is_browser_manager = true;
+                if (std.mem.eql(u8, t, "page")) is_browser_manager = false;
+            }
+        }
 
         var upstream_path_buf: [256]u8 = undefined;
         var upstream_path: []const u8 = req.url.path;
@@ -776,24 +842,16 @@ pub const StatusServer = struct {
             if (http.get(self.allocator, "127.0.0.1", target_port, "/json/list") catch null) |lr| {
                 var lr_copy = lr;
                 defer lr_copy.deinit();
-                var pos: usize = 0;
-                while (std.mem.indexOfPos(u8, lr_copy.body, pos, "\"type\": \"page\"")) |p_idx| {
-                    const window_start = if (p_idx > 300) p_idx - 300 else 0;
-                    if (std.mem.indexOfPos(u8, lr_copy.body, window_start, "\"id\": \"")) |id_idx| {
-                        const s_idx = id_idx + 7;
-                        if (std.mem.indexOfPos(u8, lr_copy.body, s_idx, "\"")) |end| {
-                            const page_id = lr_copy.body[s_idx..end];
-                            upstream_path = try std.fmt.bufPrint(&upstream_path_buf, "/devtools/page/{s}", .{page_id});
-                            std.log.info("[GATEWAY-WS] Transparently auto-routing browser WebSocket to active page target '{s}'", .{page_id});
-                            break;
-                        }
+                if (lr_copy.status_code == 200) {
+                    if (self.indexPageTargetsFromList(lr_copy.body, target_port)) |pid| {
+                        defer self.allocator.free(pid);
+                        upstream_path = try std.fmt.bufPrint(&upstream_path_buf, "/devtools/page/{s}", .{pid});
+                        std.log.info("[GATEWAY-WS] Transparently auto-routing browser WebSocket to active page target '{s}'", .{pid});
                     }
-                    pos = p_idx + 14;
                 }
             }
         }
 
-        // Build upstream HTTP upgrade request
         var req_buf: [1024]u8 = undefined;
         const key = req.header("sec-websocket-key") orelse "dGhlIHNhbXBsZSBub25jZQ==";
         const ver = req.header("sec-websocket-version") orelse "13";
@@ -808,16 +866,13 @@ pub const StatusServer = struct {
             return;
         }
 
-        // Read handshake response from Chrome
         var resp_buf: [4096]u8 = undefined;
         const resp_n = net_util.recvSocket(target_fd, &resp_buf);
-
         if (resp_n <= 0) {
             std.log.warn("[GATEWAY-WS] Upstream browser closed connection during handshake", .{});
             return;
         }
 
-        // Forward browser's 101 response to Playwright
         if (!net_util.sendSocket(client_fd, resp_buf[0..@intCast(resp_n)])) {
             std.log.warn("[GATEWAY-WS] Failed forwarding 101 handshake response to client", .{});
             return;
@@ -836,7 +891,6 @@ pub const StatusServer = struct {
         @memcpy(pump_ctx.path_buf[0..path_copy_len], req.url.path[0..path_copy_len]);
         pump_ctx.path_len = path_copy_len;
 
-        // Detach WebSocket pump so httpz worker threads are never pinned by long-lived sessions
         handed_off = true;
         if (std.Thread.spawn(.{}, runWsPump, .{pump_ctx})) |pump_thread| {
             pump_thread.detach();
@@ -851,6 +905,9 @@ pub const StatusServer = struct {
 
         var json_buf = std.ArrayList(u8).empty;
         defer json_buf.deinit(self.allocator);
+
+        self.reaper_service.mutex.lock();
+        defer self.reaper_service.mutex.unlock();
 
         try json_buf.print(self.allocator,
             \\{{
@@ -914,7 +971,6 @@ pub const StatusServer = struct {
         const restart_str = if (query) |q| q.get("restart") else null;
         const should_restart = restart_str != null and std.mem.eql(u8, restart_str.?, "true");
 
-        // 1. Find browser to rotate
         var rotated_name: []const u8 = "";
         var rotated_port: u16 = 0;
         var rotated_idx: ?usize = null;
@@ -929,8 +985,8 @@ pub const StatusServer = struct {
                 }
             }
         } else {
-            // Pick most recently active or first healthy browser
             var max_active: i64 = -1;
+            self.reaper_service.mutex.lock();
             for (self.reaper_service.statuses, 0..) |*st, i| {
                 if (st.last_active_time > max_active) {
                     max_active = st.last_active_time;
@@ -939,6 +995,8 @@ pub const StatusServer = struct {
                     rotated_idx = i;
                 }
             }
+            self.reaper_service.mutex.unlock();
+
             if (rotated_port == 0 and self.cfg.browsers.len > 0) {
                 rotated_name = self.cfg.browsers[0].name;
                 rotated_port = self.cfg.browsers[0].target_port;
@@ -953,23 +1011,19 @@ pub const StatusServer = struct {
             return;
         }
 
-        // 2. Put target browser in cooldown
         if (self.watchdog_service) |wd| {
             wd.setBrowserCooldown(rotated_port, cooldown_seconds);
         }
 
-        // 3. Stop or restart target browser if requested
         if (rotated_idx) |idx| {
             const b = self.cfg.browsers[idx];
             if (should_restart) {
                 _ = launcher.stopBrowser(self.allocator, b);
-                self.reaper_service.statuses[idx].is_healthy = false;
-                self.reaper_service.statuses[idx].tab_count = 0;
-                self.reaper_service.statuses[idx].non_blank_tab_count = 0;
+                self.reaper_service.markStopped(idx);
+                self.guid_map.prunePort(b.target_port, self.allocator);
             }
         }
 
-        // 4. Select next available browser
         const next_port = self.selectBrowser(null);
         var next_name: ?[]const u8 = null;
         if (next_port) |np| {
@@ -981,7 +1035,6 @@ pub const StatusServer = struct {
             }
         }
 
-        // 5. Construct response
         var json_buf = std.ArrayList(u8).empty;
         defer json_buf.deinit(self.allocator);
 
@@ -1046,22 +1099,30 @@ pub const StatusServer = struct {
                 if (!std.mem.eql(u8, b.name, tb)) continue;
             }
 
-            var st = &self.reaper_service.statuses[i];
-            const is_running = st.is_healthy or launcher.isBrowserHealthy(self.allocator, b.target_host, b.target_port);
+            self.reaper_service.mutex.lock();
+            const st = &self.reaper_service.statuses[i];
+            const st_healthy = st.is_healthy;
+            const st_tabs = st.tab_count;
+            const st_non_blank = st.non_blank_tab_count;
+            const st_ws = st.active_ws_count.load(.acquire);
+            const st_last_active = st.last_active_time;
+            self.reaper_service.mutex.unlock();
+
+            const is_running = st_healthy or launcher.isBrowserHealthy(self.allocator, b.target_host, b.target_port);
             if (!is_running) continue;
 
-            // Unless force=true, do not cull if active pages or WebSocket sessions exist
-            if (!force and (st.tab_count > 1 or st.non_blank_tab_count > 0 or st.active_ws_count.load(.acquire) > 0)) continue;
+            if (!force and (st_tabs > 1 or st_non_blank > 0 or st_ws > 0)) continue;
 
-            // If idle_seconds specified, only cull if inactive for >= threshold
-            if (idle_threshold > 0 and st.last_active_time > 0 and (now - st.last_active_time < idle_threshold)) {
+            if (idle_threshold > 0 and st_last_active > 0 and (now - st_last_active < idle_threshold)) {
                 continue;
             }
 
             if (launcher.stopBrowser(self.allocator, b)) {
-                st.is_healthy = false;
-                st.tab_count = 0;
-                st.non_blank_tab_count = 0;
+                self.reaper_service.markStopped(i);
+                self.guid_map.prunePort(b.target_port, self.allocator);
+                if (self.watchdog_service) |wd| {
+                    wd.setBrowserDesired(b.target_port, false);
+                }
                 culled_count += 1;
 
                 if (!first) try json_buf.append(self.allocator, ',');

@@ -101,20 +101,20 @@ function on_challenge(ctx) {
  * Invoked during tab cleanup sweeps to determine if a specific tab should be closed.
  *
  * @param {Object} ctx
- * @param {Object} ctx.tab - { id: string, url: string, title: string, is_blank: boolean }
- * @param {Object} ctx.browser - { name: string, tab_count: number }
+ * @param {Object} ctx.tab - { id: string, url: string, title: string, is_blank: boolean, is_orphan: boolean, age_seconds: number }
+ * @param {Object} ctx.browser - { name: string, tab_count: number, active_ws_count: number }
  * @param {boolean} ctx.can_reap - False if closing this tab violates keep_minimum_tabs
  *
  * @returns {boolean} True to close the tab via CDP, false to keep it open
  */
 function should_reap(ctx) {
   // Guard: Protect minimum required tab count
-  if (!ctx.can_reap) {
+  if (!ctx || !ctx.can_reap) {
     return false;
   }
 
-  // Close blank tabs and stale newtab pages
-  if (ctx.tab.is_blank) {
+  // Close blank tabs and orphaned non-blank tabs left idle with no active client
+  if (ctx.tab && (ctx.tab.is_blank || ctx.tab.is_orphan)) {
     return true;
   }
 
@@ -410,12 +410,18 @@ function test(assert) {
   });
   assert.notEqual(failoverDecision.name, 'browser_a', 'failover must not select failed browser');
 
-  // Test 3: Safety guard protects last tab
+  // Test 3: Safety guard protects last tab & reaps idle orphan tabs
   const keepLastTab = should_reap({
-    tab: { title: 'about:blank', is_blank: true },
+    tab: { title: 'about:blank', is_blank: true, is_orphan: false },
     can_reap: false,
   });
   assert.equal(keepLastTab, false, 'should_reap must protect last tab when can_reap is false');
+
+  const reapOrphanTab = should_reap({
+    tab: { url: 'https://example.com', is_blank: false, is_orphan: true, age_seconds: 90 },
+    can_reap: true,
+  });
+  assert.equal(reapOrphanTab, true, 'should_reap must reap idle orphan tabs when can_reap is true');
 
   // Test 4: Sentinel triggers failover on bot challenge
   const challengeAction = on_challenge({

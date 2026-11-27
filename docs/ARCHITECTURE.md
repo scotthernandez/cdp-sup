@@ -180,7 +180,7 @@ The scripting engine embeds the lightweight QuickJS C library, compiling directl
   - Allocates a dedicated `JSRuntime` and `JSContext`.
   - Embedded defaults (`@embedFile("default_config.js")`) ensure `cdp-sup` operates immediately out of the box with zero external configuration files.
 - **Cross-Thread Mutex & StackTop Guard (`lockJs()`)**:
-  - A lightweight atomic spin-mutex (`std.atomic.Mutex`) synchronizes access to QuickJS across concurrent `httpz` worker threads, the watchdog loop, and tab reaper sweeps.
+  - A lightweight blocking OS mutex (`src/sync.zig`: Win32 `SRWLOCK` / POSIX `pthread_mutex_t`) synchronizes access to QuickJS across concurrent `httpz` worker threads, the watchdog loop, and tab reaper sweeps.
   - Because `httpz` worker threads and background services have distinct OS call stacks, `lockJs()` calls `JS_UpdateStackTop(self.rt)` immediately upon acquiring the mutex and logs caught QuickJS exceptions cleanly.
 - **Host Utility Primitives**:
   - `console.log`, `console.warn`, `console.error`: Bridges JavaScript logging directly to stdout/stderr.
@@ -216,13 +216,13 @@ The watchdog service ensures high availability and protects against unrecoverabl
 Maintains browser health by eliminating memory leaks caused by abandoned tabs.
 
 - **Target Sweep**:
-  - Inspects `/json/list` across all browsers every 60 seconds.
+  - Inspects `/json/list` per browser every 30 seconds (`tracked_tabs` scoped per `BrowserStatus`), reclaiming extra blank tabs (`blank_tab_grace_seconds = 30`) and orphaned non-blank tabs when idle (`orphan_tab_grace_seconds = 60`).
 - **Blank Tab Identification**:
   - Identifies target pages where URL is `about:blank` or `chrome://newtab/`.
 - **Anchor Tab & Minimum Tab Guards (`canReapBlankTab`)**:
   - Checks both `page_count > keep_minimum_tabs` (default: 1) and `blank_page_count > 1` for blank targets. Chromium processes exit if their last open tab closes; keeping at least one anchor `about:blank` tab prevents closing client tabs from killing the browser.
 - **Idle Browser Cull Guards (`shouldCullIdleBrowser`)**:
-  - When `--idle-timeout` or `GET/POST /cull` runs without `force=true`, browsers are culled only when `active_ws_count == 0`, `tab_count <= 1`, and `non_blank_tab_count == 0`.
+  - When `--idle-timeout` or `GET/POST /cull` runs without `force=true`, browsers are culled only when `active_ws_count == 0` for `idle_timeout_seconds` (default `300`s, tracking both Gateway WS and 1:1 Bridge connections).
 - **QuickJS Delegation**:
   - Calls `should_reap(ctx)` with `tab.is_blank` and `can_reap` to decide blank-tab cleanup.
 - **Anti-Bot Inspection**:
