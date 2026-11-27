@@ -1,0 +1,9 @@
+zig-out/
+.zig-cache/
+zig-pkg/
+*.o
+*.obj
+*.pdb
+.vscode/
+.idea/
+data/

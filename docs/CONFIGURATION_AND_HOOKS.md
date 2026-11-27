@@ -1,0 +1,420 @@
+# Configuration & Lifecycle Hooks Specification ⚙️
+
+This document serves as the complete reference for configuring **`cdp-sup`**, writing dynamic lifecycle hooks in JavaScript, organizing multi-file rule structures, and utilizing the built-in host runtime APIs.
+
+---
+
+## 📁 Configuration File Loading Model
+
+`cdp-sup` supports flexible configuration loading to suit both simple single-file scripts and enterprise modular setups.
+
+### 1. Single File Loading (`config.js`)
+By default, `cdp-sup` searches the current working directory for `config.js` (or a legacy `rules.js`). You can also specify an explicit path using the `--config` flag:
+
+```bash
+# Load specific configuration script
+cdp-sup --config my_custom_config.js
+```
+
+### 2. Modular Directory Loading (`config/`)
+For larger architectures, you can point `--config` to a directory containing multiple `.js` files:
+
+```bash
+# Load a directory of configuration scripts
+cdp-sup --config ./config/
+```
+
+When a directory path is passed:
+1. `cdp-sup` scans the directory for all files ending in `.js`.
+2. Files are sorted in **alphanumeric order** (e.g. `01_discovery.js`, `10_routing.js`, `20_sentinel.js`, `99_tests.js`).
+3. Each script is evaluated sequentially inside the shared QuickJS context.
+4. Functions and variables declared in earlier files are immediately available to subsequent files.
+
+#### Recommended Directory Layout
+```
+my-cdp-config/
+├── 01_environment.js    # Sets up global variables, API endpoints, tokens
+├── 02_discovery.js      # Implements configure_browsers()
+├── 10_routing.js        # Implements route() and domain rules
+├── 20_sentinel.js       # Implements on_challenge() anti-bot reactions
+├── 30_reaper.js         # Implements should_reap() tab hygiene logic
+├── 40_lifecycle.js      # Implements init_browser() pre-spawn flag overrides
+└── 99_tests.js          # Implements test(assert) unit tests
+```
+
+### 3. Explicit Modular Imports via `load(path)`
+Within any script, you can dynamically load other JavaScript files using the built-in `load()` helper:
+
+```javascript
+// 01_main.js
+load('./modules/custom_domains.js');
+load('./modules/ai_escalation.js');
+
+function route(ctx) {
+  return handleCustomDomainRouting(ctx) || ctx.strategy.least_tabs;
+}
+```
+
+---
+
+## 📋 The 6 Lifecycle Hooks
+
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│ 1. TOPOLOGY & DISCOVERY: configure_browsers(configured, ctx)           │
+│    • Fired once on startup before network binding and browser spawning │
+│    • Merges static config with system discovery (Chrome, Edge, Brave)  │
+│    • Returns: Array of browser configuration objects                   │
+└──────────────────────────────────┬─────────────────────────────────────┘
+                                   │
+┌──────────────────────────────────▼─────────────────────────────────────┐
+│ 2. ROUTING & FAILOVER: route(ctx)                                      │
+│    • Fired on every new connection or after a browser failure          │
+│    • Inspects ctx.request.domain, tab counts, and health status        │
+│    • Returns: Target browser object OR strategy string ('least_tabs')  │
+└──────────────────────────────────┬─────────────────────────────────────┘
+                                   │
+┌──────────────────────────────────▼─────────────────────────────────────┐
+│ 3. CHALLENGE SENTINEL: on_challenge(ctx)                               │
+│    • Fired when CAPTCHA / Cloudflare blocker is detected in a tab      │
+│    • Escalates via webhook or alerts AI solver agent                   │
+│    • Returns: 'failover', 'notify_only', or 'ignore'                   │
+└──────────────────────────────────┬─────────────────────────────────────┘
+                                   │
+┌──────────────────────────────────▼─────────────────────────────────────┐
+│ 4. TAB HYGIENE REAPER: should_reap(ctx)                                │
+│    • Fired during periodic tab sweeps (default every 60s)              │
+│    • Built-in ctx.can_reap protects the last tab automatically         │
+│    • Returns: boolean (true = close tab via CDP, false = keep open)    │
+└──────────────────────────────────┬─────────────────────────────────────┘
+                                   │
+┌──────────────────────────────────▼─────────────────────────────────────┐
+│ 5. PROCESS PRE-SPAWN: init_browser(ctx) [alias: on_launch]             │
+│    • Fired immediately before spawning or restarting a browser process │
+│    • Returns: { executable?, user_data_dir?, flags? } or string[]      │
+└──────────────────────────────────┬─────────────────────────────────────┘
+                                   │
+┌──────────────────────────────────▼─────────────────────────────────────┐
+│ 6. TEST HARNESS: test(assert)                                          │
+│    • Fired during CLI dry-run validation (`cdp-sup --test`)            │
+│    • Executes custom unit test assertions in under 50ms                │
+└────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 1. Topology & Discovery: `configure_browsers(configured, ctx)`
+
+Invoked on supervisor startup before port allocation and process spawning. Finalizes the inventory of browser instances.
+
+### Parameters
+- **`configured`** `(Array<Object>)`: Any browsers explicitly specified in an optional static config file (or `[]` if zero-config).
+- **`ctx`** `(Object)`:
+  - `ctx.base_port` `(number)`: Base starting port (default: `9222`).
+  - `ctx.bind_address` `(string)`: IP address supervisor binds to (e.g. `'0.0.0.0'`).
+  - `ctx.lan_ip` `(string)`: Informational host LAN IP.
+
+### Return Value Schema
+Must return an **Array of Browser Objects**:
+```javascript
+[
+  {
+    name: "chrome",            // string (unique identifier)
+    target_port: 0,            // number (0 = auto-allocate sequentially from base_port)
+    executable: "auto",        // string (full binary path, or 'auto' to search system paths)
+    user_data_dir: "./data/chrome", // string (profile directory path)
+    flags: [                   // string[] (CLI arguments)
+      "--disable-blink-features=AutomationControlled",
+      "--no-first-run",
+      "--no-default-browser-check"
+    ],
+    enabled: true              // boolean (true to launch and supervise)
+  }
+]
+```
+
+### Example Implementation
+```javascript
+function configure_browsers(configured, ctx) {
+  // If static browsers were configured, preserve and enrich them
+  if (Array.isArray(configured) && configured.length > 0) {
+    return configured.map(b => ({
+      name: b.name,
+      target_port: b.target_port || 0,
+      executable: b.executable || 'auto',
+      user_data_dir: b.user_data_dir || `./data/${b.name}`,
+      flags: b.flags || ['--no-first-run', '--no-default-browser-check'],
+      enabled: b.enabled !== false
+    }));
+  }
+
+  // Zero-config: Automatically discover all available browsers on host
+  const supported = ['chrome', 'edge', 'brave'];
+  const pool = [];
+
+  for (let name of supported) {
+    const exe = findBrowser(name);
+    if (exe) {
+      pool.push({
+        name: name,
+        target_port: 0, // Automatically assigned by cdp-sup socket probe
+        executable: exe,
+        user_data_dir: `./data/${name}`,
+        flags: [
+          '--disable-blink-features=AutomationControlled',
+          '--no-first-run',
+          '--no-default-browser-check'
+        ],
+        enabled: true
+      });
+    }
+  }
+
+  return pool;
+}
+```
+
+---
+
+## 2. Routing & Failover: `route(ctx)`
+
+Invoked on every incoming connection to the Unified Gateway (`/json/version`, `/json/list`, WebSocket session) and whenever an assigned browser fails health checks or encounters a challenge.
+
+### Parameters (`RouteContext`)
+- **`ctx.status`**: `'new'` (initial request) or `'failover'` (previous browser crashed/blocked).
+- **`ctx.failed_browser`**: `{ name: string }` (populated only when `ctx.status === 'failover'`, otherwise `null`).
+- **`ctx.fail_reason`**: `'unreachable' | 'crash' | 'cooldown' | 'challenge' | null`.
+- **`ctx.request`**:
+  - `domain`: Target domain string (e.g. `'example.com'`) extracted from `?domain=` query parameter or `null`.
+  - `client_ip`: Client IP address string (e.g. `'127.0.0.1'`).
+  - `path`: Request path (e.g. `'/json/version'`).
+- **`ctx.browsers`**: Array of configured browsers:
+  ```javascript
+  [
+    { name: "chrome", target_port: 9222, is_healthy: true, tab_count: 2 },
+    { name: "edge",   target_port: 9223, is_healthy: true, tab_count: 0 },
+    { name: "brave",  target_port: 9224, is_healthy: false, tab_count: 0 }
+  ]
+  ```
+- **`ctx.strategy`**: Dictionary of built-in load-balancing strategy strings:
+  - `ctx.strategy.least_tabs` (`"least_tabs"`)
+  - `ctx.strategy.round_robin` (`"round_robin"`)
+  - `ctx.strategy.first_healthy` (`"first_healthy"`)
+
+### Return Values
+- Return a **Browser Object** from `ctx.browsers` (e.g. `return b;` or `return ctx.browsers[0];`), OR
+- Return a **Strategy String** (e.g. `return ctx.strategy.least_tabs;`).
+
+### Example Implementation
+```javascript
+function route(ctx) {
+  // 1. Log failover events
+  if (ctx.status === 'failover' && ctx.failed_browser) {
+    console.warn(`[FAILOVER] Browser '${ctx.failed_browser.name}' failed (${ctx.fail_reason}) for domain: ${ctx.request.domain}`);
+  }
+
+  // 2. Domain Affinity
+  if (ctx.request.domain) {
+    const domain = ctx.request.domain.toLowerCase();
+
+    // Route example.com -> Chrome
+    if (domain.includes('example.com')) {
+      const b = ctx.browsers.find(x => x.name === 'chrome' && x.is_healthy);
+      if (b && (!ctx.failed_browser || b.name !== ctx.failed_browser.name)) {
+        return b;
+      }
+    }
+
+    // Route example.org -> Edge
+    if (domain.includes('example.org')) {
+      const b = ctx.browsers.find(x => x.name === 'edge' && x.is_healthy);
+      if (b && (!ctx.failed_browser || b.name !== ctx.failed_browser.name)) {
+        return b;
+      }
+    }
+  }
+
+  // 3. Fallback: balance across healthy browsers with least active tabs
+  return ctx.strategy.least_tabs;
+}
+```
+
+---
+
+## 3. Challenge Sentinel: `on_challenge(ctx)`
+
+Fired whenever the sentinel detects anti-bot blocker signatures (Cloudflare *"Just a moment..."*, Akamai *"Access Denied"*, DataDome, PerimeterX, etc.) in active tab titles.
+
+### Parameters (`ChallengeContext`)
+- **`ctx.browser`**: `{ name: string }` &rarr; The browser hosting the blocked tab.
+- **`ctx.tab`**: `{ id: string, title: string, url: string }` &rarr; Tab metadata.
+- **`ctx.challenge`**: `'cloudflare' | 'akamai' | 'datadome' | 'perimeterx' | 'generic'`.
+- **`ctx.browsers`**: Array of all browsers in the pool.
+
+### Return Values
+- `'failover'`: Marks browser as blocked and immediately rotates traffic to another healthy browser.
+- `'notify_only'`: Sends webhooks/notifications but keeps routing traffic through this browser.
+- `'ignore'`: Discards detection and takes no action.
+- `{ cooldown: seconds }`: Places this browser in cooldown for a specified duration.
+
+### Example: Async AI Escalation + Auto-Failover
+```javascript
+function on_challenge(ctx) {
+  console.log(`[ALERT] Anti-bot challenge (${ctx.challenge}) detected on ${ctx.browser.name}: "${ctx.tab.title}"`);
+
+  // Asynchronously alert Telegram webhook (fire-and-forget, non-blocking)
+  const token = env('TELEGRAM_BOT_TOKEN');
+  const chatId = env('TELEGRAM_CHAT_ID');
+  if (token && chatId) {
+    fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: `🚨 Challenge detected on ${ctx.browser.name}!\nURL: ${ctx.tab.url}\nTitle: ${ctx.tab.title}`
+      }),
+      async: true // Runs in detached background thread
+    });
+  }
+
+  // Reroute future automation requests immediately
+  return 'failover';
+}
+```
+
+---
+
+## 4. Tab Hygiene Reaper: `should_reap(ctx)`
+
+Fired during periodic tab sweeps (default: every 60 seconds) for discovered page targets after native tab-floor and anchor-tab checks (`canReapBlankTab`, requiring `page_count > keep_minimum_tabs` and `blank_page_count > 1` for blank tabs).
+
+### Parameters (`ReapContext`)
+- **`ctx.tab`**: `{ is_blank: boolean }` (`true` when URL is `about:blank`, `chrome://newtab/`, or empty).
+- **`ctx.can_reap`**: `boolean` &rarr; **`false`** if closing this tab would violate `keep_minimum_tabs` or the anchor blank-tab guard.
+
+### Return Value
+- `true`: Close the tab via CDP (`/json/close/<id>`).
+- `false`: Keep the tab open.
+
+### Example Implementation
+```javascript
+function should_reap(ctx) {
+  // Safety guard: Never close tab if it violates minimum/anchor tab protection
+  if (!ctx.can_reap) {
+    return false;
+  }
+
+  // Close extra blank tabs and stale newtab pages
+  if (ctx.tab && ctx.tab.is_blank) {
+    return true;
+  }
+
+  return false;
+}
+```
+
+---
+
+## 5. Process Pre-Spawn: `init_browser(ctx)` [alias: `on_launch`]
+
+Invoked right before a browser process is launched or auto-restarted after a crash.
+
+### Parameters (`LaunchContext`)
+- **`ctx.browser` / `ctx.browser_name`**: string (e.g. `'chrome'`, `'edge'`).
+- **`ctx.target_port`**: number (allocated remote debugging port, e.g. `9222`).
+- **`ctx.user_data_dir`**: string (resolved profile directory path).
+- **`ctx.is_restart`**: boolean (`true` if restarting after a crash or failure).
+
+### Return Value
+- **`Object`**:
+  - `executable` *(string, optional)*: Explicit binary path.
+  - `user_data_dir` *(string, optional)*: Custom profile path override.
+  - `flags` *(string[], optional)*: CLI flags to append to browser process.
+- **`string[]`**: Shorthand array of additional CLI arguments.
+
+### Example Implementation
+```javascript
+function init_browser(ctx) {
+  if (ctx.is_restart) {
+    console.warn(`[RECOVERY] Restarting crashed browser instance: ${ctx.browser}...`);
+  }
+
+  return {
+    flags: [
+      '--disable-blink-features=AutomationControlled',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--window-size=1920,1080'
+    ]
+  };
+}
+```
+
+---
+
+## 6. Unit Test Definition: `test(assert)`
+
+Defines automated unit tests executed during `cdp-sup --test`.
+
+### Parameters
+- **`assert.ok(condition, message)`**: Verifies truthiness.
+- **`assert.equal(actual, expected, message)`**: Verifies strict equality (`===`).
+- **`assert.notEqual(actual, expected, message)`**: Verifies strict inequality (`!==`).
+
+### Example Implementation
+```javascript
+function test(assert) {
+  // Test domain affinity routing
+  const decision = route({
+    status: 'new',
+    request: { domain: 'example.com', client_ip: '127.0.0.1' },
+    browsers: [
+      { name: 'chrome', target_port: 9222, is_healthy: true, tab_count: 0 },
+      { name: 'edge', target_port: 9223, is_healthy: true, tab_count: 0 }
+    ],
+    strategy: { least_tabs: 'least_tabs' }
+  });
+  assert.equal(decision.name, 'chrome', 'example.com must route to chrome');
+
+  // Test sentinel failover reaction
+  const reaction = on_challenge({
+    browser: { name: 'chrome' },
+    tab: { title: 'Just a moment...', url: 'https://example.com' },
+    challenge: 'cloudflare'
+  });
+  assert.equal(reaction, 'failover', 'cloudflare must trigger failover');
+}
+```
+
+---
+
+## 🛠️ Built-in Native Host APIs
+
+The embedded QuickJS runtime provides direct access to high-performance native host utilities without external packages:
+
+| API | Signature | Description |
+| :--- | :--- | :--- |
+| `console.log/warn/error` | `console.log(...args)` | Host-bridged formatted stdout/stderr logging. |
+| `env` / `process.env` | `env(key)` / `process.env[key]` | Reads host environment variables. |
+| `sleep` | `sleep(ms)` | Synchronous millisecond pause. |
+| `fetch` | `fetch(url, [options])` | HTTP client with sync and detached background async modes. |
+| `exec` | `exec(cmd, [args])` | Executes host system binaries; returns `{ exit_code, ok }`. |
+| `fs.existsSync` / `fileExists`| `fs.existsSync(path)` | Synchronous file existence check. |
+| `process.platform` | `'win32' \| 'linux' \| 'darwin'` | Host operating system identifier. |
+| `process.arch` | `'x64' \| 'arm64' \| 'unknown'` | Host CPU architecture identifier. |
+| `load` | `load(path)` | Dynamically loads and evaluates another JS file into scope. |
+
+### `fetch(url, [options])` Deep-Dive
+```javascript
+// Synchronous GET with JSON parsing:
+const res = fetch('http://127.0.0.1:8000/api/health');
+if (res.ok) {
+  console.log('Status:', res.json().status);
+}
+
+// Fire-and-forget asynchronous POST (non-blocking):
+fetch('http://127.0.0.1:8000/api/alert', {
+  method: 'POST',
+  body: JSON.stringify({ event: 'browser_down', name: 'chrome' }),
+  async: true // Spawns detached native worker thread
+});
+```
