@@ -252,10 +252,13 @@ Fired whenever the sentinel detects anti-bot blocker signatures (Cloudflare *"Ju
 - **`ctx.browsers`**: Array of all browsers in the pool.
 
 ### Return Values
-- `'failover'`: Marks browser as blocked and immediately rotates traffic to another healthy browser.
+- `{ action: 'await_human', hold_seconds: 900 }` (or `'await_human'`): Keeps the challenged tab open and immune to orphan reaping / idle culling for `hold_seconds`, focuses the tab, fails over multi-browser pools during the hold, and auto-resumes (`on_challenge_resolved`) once solved or cleared via `/resolve`.
+- `'failover'`: Marks browser as blocked, closes challenged tab, and immediately rotates traffic to another healthy browser.
 - `'notify_only'`: Sends webhooks/notifications but keeps routing traffic through this browser.
 - `'ignore'`: Discards detection and takes no action.
 - `{ cooldown: seconds }`: Places this browser in cooldown for a specified duration.
+
+Built-in Gotify and Telegram dispatch (`notifyChallenge`) reads optional `.env` / environment keys: `GOTIFY_URL`, `GOTIFY_TOKEN`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_THREAD_ID`, `CDP_UI_URL`, `CDP_PUBLIC_URL`, `CDP_HOST_LABEL`, `CDP_CHALLENGE_MODE`, and `CDP_HOLD_SECONDS`.
 
 ### Example: Async AI Escalation + Auto-Failover
 ```javascript

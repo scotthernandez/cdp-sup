@@ -102,6 +102,18 @@ pub const WatchdogService = struct {
         }
     }
 
+    pub fn clearBrowserCooldown(self: *WatchdogService, port: u16) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.cfg.browsers, 0..) |b, i| {
+            if (b.target_port == port) {
+                self.states[i].cooldown_until = 0;
+                self.states[i].consecutive_failures = 0;
+                break;
+            }
+        }
+    }
+
     pub fn setBrowserCooldownByName(self: *WatchdogService, name: []const u8, seconds: u32) ?u16 {
         self.mutex.lock();
         defer self.mutex.unlock();

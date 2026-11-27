@@ -189,3 +189,24 @@ test "Reaper: blank tab guard, orphan expiration, per-browser isolation, and idl
     r_svc.endWebSocket(9222);
     try testing.expectEqual(@as(usize, 0), r_svc.activeWebSocketCount(9222));
 }
+
+
+test "Launcher: appendUniqueArg deduplicates flags while preserving order" {
+    const allocator = testing.allocator;
+    var argv = std.ArrayList([]const u8).empty;
+    defer argv.deinit(allocator);
+
+    try argv.append(allocator, "/usr/bin/chromium");
+    try @import("launcher.zig").appendUniqueArg(&argv, allocator, "--no-sandbox");
+    try @import("launcher.zig").appendUniqueArg(&argv, allocator, "--ozone-platform=x11");
+    try @import("launcher.zig").appendUniqueArg(&argv, allocator, "--no-sandbox");
+    try testing.expectEqual(@as(usize, 3), argv.items.len);
+    try testing.expectEqualStrings("--ozone-platform=x11", argv.items[2]);
+}
+
+test "Reaper: shouldNotifyChallenge deduplicates repeats inside window" {
+    try testing.expect(reaper.ReaperService.shouldNotifyChallenge("", "T1", 0, 1000));
+    try testing.expect(!reaper.ReaperService.shouldNotifyChallenge("T1", "T1", 1000, 1200));
+    try testing.expect(reaper.ReaperService.shouldNotifyChallenge("T1", "T2", 1000, 1200));
+    try testing.expect(reaper.ReaperService.shouldNotifyChallenge("T1", "T1", 1000, 1700));
+}

@@ -151,7 +151,168 @@ pub const ChallengeAction = union(enum) {
     notify_only: void,
     ignore: void,
     cooldown: u32,
+    await_human: u32,
 };
+
+var dry_run_fetch = std.atomic.Value(bool).init(false);
+
+const DotEnvEntry = struct {
+    key: []u8,
+    val: []u8,
+};
+
+var dotenv_mutex: Mutex = .{};
+var dotenv_entries: std.ArrayList(DotEnvEntry) = .empty;
+
+pub fn setDotEnvValue(key: []const u8, val: []const u8) !void {
+    if (key.len == 0) return;
+    const alloc = std.heap.smp_allocator;
+    dotenv_mutex.lock();
+    defer dotenv_mutex.unlock();
+
+    for (dotenv_entries.items) |*entry| {
+        if (std.mem.eql(u8, entry.key, key)) {
+            const new_val = try alloc.dupe(u8, val);
+            alloc.free(entry.val);
+            entry.val = new_val;
+            return;
+        }
+    }
+
+    const k_dup = try alloc.dupe(u8, key);
+    errdefer alloc.free(k_dup);
+    const v_dup = try alloc.dupe(u8, val);
+    errdefer alloc.free(v_dup);
+    try dotenv_entries.append(alloc, .{ .key = k_dup, .val = v_dup });
+}
+
+pub fn getDotEnvValue(key: []const u8) ?[]const u8 {
+    dotenv_mutex.lock();
+    defer dotenv_mutex.unlock();
+    for (dotenv_entries.items) |entry| {
+        if (std.mem.eql(u8, entry.key, key)) return entry.val;
+    }
+    return null;
+}
+
+pub fn clearDotEnv() void {
+    const alloc = std.heap.smp_allocator;
+    dotenv_mutex.lock();
+    defer dotenv_mutex.unlock();
+    for (dotenv_entries.items) |entry| {
+        alloc.free(entry.key);
+        alloc.free(entry.val);
+    }
+    dotenv_entries.clearRetainingCapacity();
+}
+
+pub fn parseDotEnvContent(content: []const u8) void {
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+
+        const clean_line = if (std.mem.startsWith(u8, line, "export "))
+            std.mem.trimStart(u8, line["export ".len..], " \t")
+        else
+            line;
+
+        const eq_idx = std.mem.indexOfScalar(u8, clean_line, '=') orelse continue;
+        const key = std.mem.trim(u8, clean_line[0..eq_idx], " \t");
+        if (key.len == 0) continue;
+
+        var val = std.mem.trim(u8, clean_line[eq_idx + 1 ..], " \t");
+        if (val.len >= 2 and ((val[0] == '"' and val[val.len - 1] == '"') or (val[0] == '\'' and val[val.len - 1] == '\''))) {
+            val = val[1 .. val.len - 1];
+        } else if (std.mem.indexOf(u8, val, " #")) |cmt| {
+            val = std.mem.trimEnd(u8, val[0..cmt], " \t");
+        }
+        setDotEnvValue(key, val) catch {};
+    }
+}
+
+pub fn loadDotEnvFile(path: []const u8) void {
+    if (path.len == 0) return;
+    const alloc = std.heap.smp_allocator;
+    const content = readFileAlloc(alloc, path, 128 * 1024) catch return;
+    defer alloc.free(content);
+    parseDotEnvContent(content);
+}
+
+pub fn loadEnvForConfig(config_path: []const u8, explicit_env_file: ?[]const u8) void {
+    loadDotEnvFile(".env");
+    if (config_path.len > 0) {
+        if (isDirectory(config_path)) {
+            var p_buf: [1024]u8 = undefined;
+            if (std.fmt.bufPrint(&p_buf, "{s}/.env", .{config_path}) catch null) |sub_env| {
+                loadDotEnvFile(sub_env);
+            }
+        } else if (std.mem.lastIndexOfAny(u8, config_path, "/\\")) |sep| {
+            var p_buf: [1024]u8 = undefined;
+            if (std.fmt.bufPrint(&p_buf, "{s}/.env", .{config_path[0..sep]}) catch null) |sub_env| {
+                loadDotEnvFile(sub_env);
+            }
+        }
+    }
+    if (explicit_env_file) |ef| {
+        loadDotEnvFile(ef);
+    }
+}
+
+pub fn redactSecretUrl(url: []const u8, buf: []u8) []const u8 {
+    var pos: usize = 0;
+    var out_len: usize = 0;
+    const marker = "<REDACTED>";
+
+    while (pos < url.len and out_len < buf.len) {
+        const tok_m = std.mem.indexOfPos(u8, url, pos, "token=");
+        const bot_m = std.mem.indexOfPos(u8, url, pos, "/bot");
+
+        var use_tok = false;
+        var next_m: ?usize = null;
+        if (tok_m) |ti| {
+            if (bot_m) |bi| {
+                if (ti <= bi) {
+                    next_m = ti;
+                    use_tok = true;
+                } else {
+                    next_m = bi;
+                }
+            } else {
+                next_m = ti;
+                use_tok = true;
+            }
+        } else if (bot_m) |bi| {
+            next_m = bi;
+        }
+
+        const idx = next_m orelse {
+            const rem = @min(url.len - pos, buf.len - out_len);
+            @memcpy(buf[out_len .. out_len + rem], url[pos .. pos + rem]);
+            out_len += rem;
+            break;
+        };
+
+        const prefix_len: usize = if (use_tok) "token=".len else "/bot".len;
+        const copy_pre = @min((idx + prefix_len) - pos, buf.len - out_len);
+        @memcpy(buf[out_len .. out_len + copy_pre], url[pos .. pos + copy_pre]);
+        out_len += copy_pre;
+
+        const m_copy = @min(marker.len, buf.len - out_len);
+        @memcpy(buf[out_len .. out_len + m_copy], marker[0..m_copy]);
+        out_len += m_copy;
+
+        var scan = idx + prefix_len;
+        while (scan < url.len) : (scan += 1) {
+            const c = url[scan];
+            if (use_tok and c == '&') break;
+            if (!use_tok and (c == '/' or c == '?')) break;
+        }
+        pos = scan;
+    }
+
+    return buf[0..out_len];
+}
 
 pub const TabInfo = struct {
     id: []const u8,
@@ -193,6 +354,9 @@ pub fn jsEnv(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.JS
         const span = std.mem.span(val_c);
         return qjs.JS_NewStringLen(ctx.?, span.ptr, span.len);
     }
+    if (getDotEnvValue(std.mem.span(key_c))) |val| {
+        return qjs.JS_NewStringLen(ctx.?, val.ptr, val.len);
+    }
     return qjs.JS_UNDEFINED;
 }
 
@@ -209,6 +373,7 @@ const AsyncFetchArgs = struct {
     url: []const u8,
     method: []const u8,
     body: ?[]const u8,
+    content_type: ?[]const u8,
 };
 
 fn runAsyncFetchWorker(args: AsyncFetchArgs) void {
@@ -216,12 +381,13 @@ fn runAsyncFetchWorker(args: AsyncFetchArgs) void {
     defer alloc.free(args.url);
     defer alloc.free(args.method);
     defer if (args.body) |b| alloc.free(b);
+    defer if (args.content_type) |ct| alloc.free(ct);
 
-    const res = doHttpFetch(alloc, args.url, args.method, args.body);
+    const res = doHttpFetch(alloc, args.url, args.method, args.body, args.content_type);
     if (res.body.len > 0) alloc.free(res.body);
 }
 
-fn doHttpFetch(allocator: std.mem.Allocator, url: []const u8, method_str: []const u8, body: ?[]const u8) struct { status: u16, body: []const u8 } {
+fn doHttpFetch(allocator: std.mem.Allocator, url: []const u8, method_str: []const u8, body: ?[]const u8, content_type_opt: ?[]const u8) struct { status: u16, body: []const u8 } {
     const io_instance = if (builtin.is_test) std.testing.io else main.io;
     var client = std.http.Client{
         .allocator = allocator,
@@ -243,18 +409,35 @@ fn doHttpFetch(allocator: std.mem.Allocator, url: []const u8, method_str: []cons
     var writer_buf: [64 * 1024]u8 = undefined;
     var writer = std.Io.Writer.fixed(&writer_buf);
 
+    const effective_ct: ?[]const u8 = if (content_type_opt) |ct|
+        ct
+    else if (body != null)
+        "application/json"
+    else
+        null;
+
     const res = client.fetch(.{
         .location = .{ .url = url },
         .method = method,
         .payload = body,
+        .headers = .{
+            .content_type = if (effective_ct) |ct| .{ .override = ct } else .default,
+        },
         .response_writer = &writer,
         .keep_alive = false,
     }) catch |err| {
-        std.log.warn("[SCRIPT-FETCH] Request to {s} failed: {any}", .{ url, err });
+        var redact_buf: [512]u8 = undefined;
+        const safe_url = redactSecretUrl(url, &redact_buf);
+        std.log.warn("[SCRIPT-FETCH] Request to {s} failed: {any}", .{ safe_url, err });
         return .{ .status = 0, .body = "" };
     };
 
     const status_val: u16 = @intFromEnum(res.status);
+    if (status_val >= 400) {
+        var redact_buf: [512]u8 = undefined;
+        const safe_url = redactSecretUrl(url, &redact_buf);
+        std.log.warn("[SCRIPT-FETCH] Request to {s} returned HTTP {d}", .{ safe_url, status_val });
+    }
     const body_copy = allocator.dupe(u8, writer_buf[0..writer.end]) catch "";
     return .{ .status = status_val, .body = body_copy };
 }
@@ -293,6 +476,8 @@ pub fn jsFetch(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.
     var body_opt: ?[]const u8 = null;
     var body_c_ptr: ?[*:0]const u8 = null;
     defer if (body_c_ptr) |b_c| qjs.JS_FreeCString(ctx.?, b_c);
+    var ct_buf: [128]u8 = undefined;
+    var ct_opt: ?[]const u8 = null;
     var is_async = false;
 
     if (argc >= 2 and qjs.JS_IsObject(argv[1])) {
@@ -310,12 +495,31 @@ pub fn jsFetch(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.
 
         const body_val = qjs.JS_GetPropertyStr(ctx.?, argv[1], "body");
         defer qjs.JS_FreeValue(ctx.?, body_val);
-        if (!qjs.JS_IsUndefined(body_val)) {
+        if (!qjs.JS_IsUndefined(body_val) and !qjs.JS_IsNull(body_val)) {
             body_c_ptr = qjs.JS_ToCString(ctx.?, body_val);
             if (body_c_ptr) |b_c| {
                 body_opt = std.mem.span(b_c);
                 if (std.mem.eql(u8, method_str, "GET")) {
                     method_str = "POST";
+                }
+            }
+        }
+
+        const hdrs_val = qjs.JS_GetPropertyStr(ctx.?, argv[1], "headers");
+        defer qjs.JS_FreeValue(ctx.?, hdrs_val);
+        if (qjs.JS_IsObject(hdrs_val)) {
+            for ([_][*:0]const u8{ "Content-Type", "content-type" }) |hk| {
+                const ct_val = qjs.JS_GetPropertyStr(ctx.?, hdrs_val, hk);
+                defer qjs.JS_FreeValue(ctx.?, ct_val);
+                if (!qjs.JS_IsUndefined(ct_val) and !qjs.JS_IsNull(ct_val)) {
+                    if (qjs.JS_ToCString(ctx.?, ct_val)) |ct_c| {
+                        defer qjs.JS_FreeCString(ctx.?, ct_c);
+                        const ct_span = std.mem.span(ct_c);
+                        const copy_len = @min(ct_span.len, ct_buf.len);
+                        @memcpy(ct_buf[0..copy_len], ct_span[0..copy_len]);
+                        ct_opt = ct_buf[0..copy_len];
+                        break;
+                    }
                 }
             }
         }
@@ -327,6 +531,10 @@ pub fn jsFetch(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.
         }
     }
 
+    if (dry_run_fetch.load(.acquire)) {
+        return makeResponse(ctx.?, 200, true, "{\"ok\":true,\"dry_run\":true}", is_async);
+    }
+
     const alloc = std.heap.smp_allocator;
     if (is_async) {
         const url_copy = alloc.dupe(u8, url) catch return qjs.JS_UNDEFINED;
@@ -335,16 +543,19 @@ pub fn jsFetch(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.
             return qjs.JS_UNDEFINED;
         };
         const body_copy = if (body_opt) |b| (alloc.dupe(u8, b) catch null) else null;
+        const ct_copy = if (ct_opt) |ct| (alloc.dupe(u8, ct) catch null) else null;
 
         const worker_args = AsyncFetchArgs{
             .url = url_copy,
             .method = method_copy,
             .body = body_copy,
+            .content_type = ct_copy,
         };
         const thread = std.Thread.spawn(.{}, runAsyncFetchWorker, .{worker_args}) catch {
             alloc.free(url_copy);
             alloc.free(method_copy);
             if (body_copy) |b| alloc.free(b);
+            if (ct_copy) |ct| alloc.free(ct);
             return qjs.JS_UNDEFINED;
         };
         thread.detach();
@@ -352,7 +563,7 @@ pub fn jsFetch(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.
         return makeResponse(ctx.?, 200, true, "", true);
     }
 
-    const result = doHttpFetch(alloc, url, method_str, body_opt);
+    const result = doHttpFetch(alloc, url, method_str, body_opt, ct_opt);
     defer if (result.body.len > 0) alloc.free(result.body);
 
     return makeResponse(ctx.?, result.status, result.status >= 200 and result.status < 300, result.body, false);
@@ -911,6 +1122,18 @@ pub const ScriptEngine = struct {
     }
 
     pub fn evalChallenge(self: *ScriptEngine, browser_name: []const u8, title: []const u8, url: []const u8, challenge: []const u8) ChallengeAction {
+        return self.evalChallengeDetailed(browser_name, 0, "", title, url, challenge);
+    }
+
+    pub fn evalChallengeDetailed(
+        self: *ScriptEngine,
+        browser_name: []const u8,
+        target_port: u16,
+        tab_id: []const u8,
+        title: []const u8,
+        url: []const u8,
+        challenge: []const u8,
+    ) ChallengeAction {
         self.lockJs();
         defer self.mutex.unlock();
 
@@ -928,14 +1151,17 @@ pub const ScriptEngine = struct {
 
         const b_obj = qjs.JS_NewObject(self.ctx);
         _ = qjs.JS_SetPropertyStr(self.ctx, b_obj, "name", qjs.JS_NewStringLen(self.ctx, browser_name.ptr, browser_name.len));
+        _ = qjs.JS_SetPropertyStr(self.ctx, b_obj, "target_port", qjs.JS_NewInt32(self.ctx, @intCast(target_port)));
         _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "browser", b_obj);
 
         const tab_obj = qjs.JS_NewObject(self.ctx);
+        _ = qjs.JS_SetPropertyStr(self.ctx, tab_obj, "id", qjs.JS_NewStringLen(self.ctx, tab_id.ptr, tab_id.len));
         _ = qjs.JS_SetPropertyStr(self.ctx, tab_obj, "title", qjs.JS_NewStringLen(self.ctx, title.ptr, title.len));
         _ = qjs.JS_SetPropertyStr(self.ctx, tab_obj, "url", qjs.JS_NewStringLen(self.ctx, url.ptr, url.len));
         _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "tab", tab_obj);
 
         _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "challenge", qjs.JS_NewStringLen(self.ctx, challenge.ptr, challenge.len));
+        _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "dry_run", qjs.JS_NewBool(self.ctx, if (dry_run_fetch.load(.acquire)) 1 else 0));
 
         var args = [_]qjs.JSValue{ctx_obj};
         const result = qjs.JS_Call(self.ctx, fn_val, global, 1, &args);
@@ -954,10 +1180,81 @@ pub const ScriptEngine = struct {
                 const s = std.mem.span(c);
                 if (std.mem.eql(u8, s, "ignore")) return .ignore;
                 if (std.mem.eql(u8, s, "notify_only")) return .notify_only;
+                if (std.mem.eql(u8, s, "await_human")) return .{ .await_human = 900 };
+                if (std.mem.eql(u8, s, "failover")) return .failover;
+            }
+        } else if (qjs.JS_IsObject(result)) {
+            const act_val = qjs.JS_GetPropertyStr(self.ctx, result, "action");
+            defer qjs.JS_FreeValue(self.ctx, act_val);
+
+            var hold_sec: u32 = 900;
+            const hold_val = qjs.JS_GetPropertyStr(self.ctx, result, "hold_seconds");
+            defer qjs.JS_FreeValue(self.ctx, hold_val);
+            if (!qjs.JS_IsUndefined(hold_val) and !qjs.JS_IsNull(hold_val)) {
+                var h_int: i32 = 0;
+                if (qjs.JS_ToInt32(self.ctx, &h_int, hold_val) == 0 and h_int > 0) {
+                    hold_sec = @intCast(h_int);
+                }
+            }
+
+            if (qjs.JS_IsString(act_val)) {
+                if (qjs.JS_ToCString(self.ctx, act_val)) |ac| {
+                    defer qjs.JS_FreeCString(self.ctx, ac);
+                    const s = std.mem.span(ac);
+                    if (std.mem.eql(u8, s, "await_human")) return .{ .await_human = hold_sec };
+                    if (std.mem.eql(u8, s, "notify_only")) return .notify_only;
+                    if (std.mem.eql(u8, s, "ignore")) return .ignore;
+                    if (std.mem.eql(u8, s, "failover")) return .failover;
+                    if (std.mem.eql(u8, s, "cooldown")) {
+                        const cd_val = qjs.JS_GetPropertyStr(self.ctx, result, "cooldown");
+                        defer qjs.JS_FreeValue(self.ctx, cd_val);
+                        var cd_int: i32 = 60;
+                        _ = qjs.JS_ToInt32(self.ctx, &cd_int, cd_val);
+                        return .{ .cooldown = if (cd_int > 0) @intCast(cd_int) else 60 };
+                    }
+                }
+            }
+
+            const cd_val = qjs.JS_GetPropertyStr(self.ctx, result, "cooldown");
+            defer qjs.JS_FreeValue(self.ctx, cd_val);
+            if (!qjs.JS_IsUndefined(cd_val) and !qjs.JS_IsNull(cd_val)) {
+                var cd_int: i32 = 0;
+                if (qjs.JS_ToInt32(self.ctx, &cd_int, cd_val) == 0 and cd_int > 0) {
+                    return .{ .cooldown = @intCast(cd_int) };
+                }
             }
         }
 
         return .failover;
+    }
+
+    pub fn evalChallengeResolved(self: *ScriptEngine, browser_name: []const u8, target_port: u16, prev_title: []const u8) void {
+        if (dry_run_fetch.load(.acquire)) return;
+        self.lockJs();
+        defer self.mutex.unlock();
+
+        const global = qjs.JS_GetGlobalObject(self.ctx);
+        defer qjs.JS_FreeValue(self.ctx, global);
+
+        const fn_val = qjs.JS_GetPropertyStr(self.ctx, global, "on_challenge_resolved");
+        defer qjs.JS_FreeValue(self.ctx, fn_val);
+        if (qjs.JS_IsFunction(self.ctx, fn_val) == 0) return;
+
+        const ctx_obj = qjs.JS_NewObject(self.ctx);
+        const b_obj = qjs.JS_NewObject(self.ctx);
+        _ = qjs.JS_SetPropertyStr(self.ctx, b_obj, "name", qjs.JS_NewStringLen(self.ctx, browser_name.ptr, browser_name.len));
+        _ = qjs.JS_SetPropertyStr(self.ctx, b_obj, "target_port", qjs.JS_NewInt32(self.ctx, @intCast(target_port)));
+        _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "browser", b_obj);
+        _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "previous_title", qjs.JS_NewStringLen(self.ctx, prev_title.ptr, prev_title.len));
+
+        var args = [_]qjs.JSValue{ctx_obj};
+        const result = qjs.JS_Call(self.ctx, fn_val, global, 1, &args);
+        defer qjs.JS_FreeValue(self.ctx, result);
+        defer qjs.JS_FreeValue(self.ctx, ctx_obj);
+
+        if (qjs.JS_IsException(result)) {
+            logJsException(self.ctx, "Exception in on_challenge_resolved(ctx)");
+        }
     }
 
     pub fn evalShouldReapDetailed(self: *ScriptEngine, r_ctx: ReapContext) bool {
@@ -1305,6 +1602,9 @@ pub const ScriptEngine = struct {
     };
 
     pub fn runRuleSelfTest(self: *ScriptEngine, allocator: std.mem.Allocator) !TestReport {
+        dry_run_fetch.store(true, .release);
+        defer dry_run_fetch.store(false, .release);
+
         self.lockJs();
         defer self.mutex.unlock();
 
@@ -1394,12 +1694,15 @@ pub const ScriptEngine = struct {
             report.failed += 1;
         }
 
-        if (ch_action == .failover) {
-            std.debug.print("  ✔ [on_challenge]       Cloudflare block detected -> returns 'failover'\n", .{});
-            report.passed += 1;
-        } else {
-            std.debug.print("  ✖ [on_challenge]       unexpected challenge action: {s}\n", .{@tagName(ch_action)});
-            report.failed += 1;
+        switch (ch_action) {
+            .failover, .await_human, .cooldown, .notify_only => {
+                std.debug.print("  ✔ [on_challenge]       Cloudflare block handled -> returns '{s}'\n", .{@tagName(ch_action)});
+                report.passed += 1;
+            },
+            .ignore => {
+                std.debug.print("  ✖ [on_challenge]       unexpected challenge action: ignore\n", .{});
+                report.failed += 1;
+            },
         }
 
         if (reap_blank and !reap_last) {
@@ -1435,7 +1738,8 @@ pub const ScriptEngine = struct {
                     \\    equal: function(a, b, m) { if (a !== b) throw new Error((m || 'assert.equal failed') + ': expected ' + b + ', got ' + a); passed++; },
                     \\    notEqual: function(a, b, m) { if (a === b) throw new Error((m || 'assert.notEqual failed') + ': expected not ' + b); passed++; }
                     \\  };
-                    \\  test(assert);
+                    \\  globalThis.__CDP_DRY_RUN = true;
+                    \\  try { test(assert); } finally { globalThis.__CDP_DRY_RUN = false; }
                     \\  return passed;
                     \\})()
                 ;

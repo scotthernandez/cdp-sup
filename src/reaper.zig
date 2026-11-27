@@ -27,6 +27,12 @@ pub const BrowserStatus = struct {
     error_count: usize = 0,
     challenge_detected: bool = false,
     last_challenge_title: [128]u8 = @splat(0),
+    human_hold_until: i64 = 0,
+    last_alerted_tab_id: [64]u8 = @splat(0),
+    last_alerted_tab_len: usize = 0,
+    last_alerted_time: i64 = 0,
+    cull_count: usize = 0,
+    challenge_count: usize = 0,
     browser_product: [64]u8 = @splat(0),
     user_agent: [128]u8 = @splat(0),
     discovered: bool = false,
@@ -40,6 +46,11 @@ pub const BrowserStatus = struct {
     pub fn getUserAgent(self: *const BrowserStatus) []const u8 {
         const len = std.mem.indexOfScalar(u8, &self.user_agent, 0) orelse self.user_agent.len;
         return self.user_agent[0..len];
+    }
+
+    pub fn getLastChallengeTitle(self: *const BrowserStatus) []const u8 {
+        const len = std.mem.indexOfScalar(u8, &self.last_challenge_title, 0) orelse self.last_challenge_title.len;
+        return self.last_challenge_title[0..len];
     }
 };
 
@@ -176,6 +187,14 @@ pub const ReaperService = struct {
         }
     }
 
+    pub const CHALLENGE_DEDUP_SECONDS: i64 = 600;
+
+    pub fn shouldNotifyChallenge(last_id: []const u8, new_id: []const u8, last_time: i64, now: i64) bool {
+        if (last_id.len == 0 or last_time <= 0) return true;
+        if (!std.mem.eql(u8, last_id, new_id)) return true;
+        return (now - last_time) >= CHALLENGE_DEDUP_SECONDS;
+    }
+
     pub fn markStopped(self: *ReaperService, idx: usize) void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -184,7 +203,128 @@ pub const ReaperService = struct {
         self.statuses[idx].tab_count = 0;
         self.statuses[idx].non_blank_tab_count = 0;
         self.statuses[idx].challenge_detected = false;
+        self.statuses[idx].human_hold_until = 0;
+        self.statuses[idx].last_alerted_tab_len = 0;
+        self.statuses[idx].last_alerted_time = 0;
         self.statuses[idx].tracked_tabs.clearRetainingCapacity();
+    }
+
+    pub fn clearChallengeHold(self: *ReaperService, target_name: ?[]const u8) usize {
+        var cleared: usize = 0;
+        for (self.cfg.browsers, 0..) |b, i| {
+            if (target_name) |tn| {
+                if (!std.mem.eql(u8, b.name, tn)) continue;
+            }
+            var had_challenge = false;
+            var prev_title_buf: [128]u8 = @splat(0);
+            var prev_title_len: usize = 0;
+
+            self.mutex.lock();
+            const st = &self.statuses[i];
+            if (st.challenge_detected or st.human_hold_until > 0) {
+                had_challenge = true;
+                const pt = st.getLastChallengeTitle();
+                prev_title_len = @min(pt.len, prev_title_buf.len);
+                @memcpy(prev_title_buf[0..prev_title_len], pt[0..prev_title_len]);
+            }
+            st.challenge_detected = false;
+            st.human_hold_until = 0;
+            st.last_alerted_tab_len = 0;
+            st.last_alerted_time = 0;
+            @memset(&st.last_challenge_title, 0);
+            self.mutex.unlock();
+
+            if (had_challenge) {
+                cleared += 1;
+                if (self.watchdog_service) |wd| {
+                    wd.clearBrowserCooldown(b.target_port);
+                }
+                self.script_engine.evalChallengeResolved(b.name, b.target_port, prev_title_buf[0..prev_title_len]);
+                std.log.info("[SENTINEL] Challenge hold resolved for '{s}'", .{b.name});
+            }
+        }
+        return cleared;
+    }
+
+    pub fn recordChallengeEvent(
+        self: *ReaperService,
+        idx: usize,
+        tab_id: []const u8,
+        title: []const u8,
+        url: []const u8,
+    ) script.ChallengeAction {
+        if (idx >= self.statuses.len or idx >= self.cfg.browsers.len) return .ignore;
+        const b = self.cfg.browsers[idx];
+        const status = &self.statuses[idx];
+        const now = time.getTimestamp();
+        const dedup_key = if (tab_id.len > 0) tab_id else if (url.len > 0) url else "__external__";
+
+        self.mutex.lock();
+        const prev_id = status.last_alerted_tab_id[0..status.last_alerted_tab_len];
+        const should_eval = shouldNotifyChallenge(prev_id, dedup_key, status.last_alerted_time, now);
+        status.challenge_detected = true;
+        @memset(&status.last_challenge_title, 0);
+        const title_copy = @min(title.len, 127);
+        @memcpy(status.last_challenge_title[0..title_copy], title[0..title_copy]);
+        if (should_eval) {
+            const key_copy = @min(dedup_key.len, 63);
+            @memset(&status.last_alerted_tab_id, 0);
+            @memcpy(status.last_alerted_tab_id[0..key_copy], dedup_key[0..key_copy]);
+            status.last_alerted_tab_len = key_copy;
+            status.last_alerted_time = now;
+            status.challenge_count += 1;
+        }
+        self.mutex.unlock();
+
+        if (!should_eval) {
+            return .notify_only;
+        }
+
+        const kind = identifyChallenge(title, url);
+        const action = self.script_engine.evalChallengeDetailed(b.name, b.target_port, tab_id, title, url, kind);
+
+        switch (action) {
+            .await_human => |raw_hold| {
+                const hold_sec: u32 = if (raw_hold > 0) raw_hold else 900;
+                self.mutex.lock();
+                status.human_hold_until = now + @as(i64, hold_sec);
+                status.last_active_time = now;
+                self.mutex.unlock();
+
+                if (tab_id.len > 0) {
+                    var act_buf: [128]u8 = undefined;
+                    if (std.fmt.bufPrint(&act_buf, "/json/activate/{s}", .{tab_id}) catch null) |act_path| {
+                        if (http.get(self.allocator, b.target_host, b.target_port, act_path) catch null) |ar| {
+                            var ar_mut = ar;
+                            ar_mut.deinit();
+                        }
+                    }
+                }
+                if (self.cfg.browsers.len > 1) {
+                    if (self.watchdog_service) |wd| {
+                        wd.setBrowserCooldown(b.target_port, hold_sec);
+                    }
+                }
+                std.log.warn("[SENTINEL] Challenge on '{s}' ('{s}') awaiting human resolution for {d}s", .{
+                    b.name,
+                    title,
+                    hold_sec,
+                });
+            },
+            .cooldown => |sec| {
+                std.log.warn("[SENTINEL] Anti-bot challenge on {s}. Cooling down browser for {d}s.", .{ b.name, sec });
+                if (self.watchdog_service) |wd| {
+                    wd.setBrowserCooldown(b.target_port, sec);
+                }
+            },
+            .failover => {
+                if (self.watchdog_service) |wd| {
+                    wd.setBrowserCooldown(b.target_port, self.cfg.watchdog.cooldown_seconds);
+                }
+            },
+            .notify_only, .ignore => {},
+        }
+        return action;
     }
 
     pub fn canReapBlankTab(
@@ -428,8 +568,13 @@ pub const ReaperService = struct {
         var active_ids = std.ArrayList([]const u8).empty;
         defer active_ids.deinit(self.allocator);
 
-        var first_challenge_action: ?script.ChallengeAction = null;
+        self.mutex.lock();
+        const was_challenged = status.challenge_detected or (status.human_hold_until > 0);
+        self.mutex.unlock();
+
+        var first_challenge_id: []const u8 = "";
         var first_challenge_title: []const u8 = "";
+        var first_challenge_url: []const u8 = "";
 
         for (parsed.value) |target| {
             if (!std.mem.eql(u8, target.type, "page")) continue;
@@ -443,62 +588,45 @@ pub const ReaperService = struct {
             }
 
             if (isChallenge(target.title, target.url)) {
-                has_challenge = true;
-                if (first_challenge_action == null) {
+                if (!has_challenge) {
+                    has_challenge = true;
+                    first_challenge_id = target.id;
                     first_challenge_title = target.title;
-                    const challenge_kind = identifyChallenge(target.title, target.url);
-                    first_challenge_action = self.script_engine.evalChallenge(b.name, target.title, target.url, challenge_kind);
+                    first_challenge_url = target.url;
                 }
             }
         }
 
         if (has_challenge) {
-            self.mutex.lock();
-            @memset(&status.last_challenge_title, 0);
-            const copy_len = @min(first_challenge_title.len, 127);
-            @memcpy(status.last_challenge_title[0..copy_len], first_challenge_title[0..copy_len]);
-            self.mutex.unlock();
-
-            if (first_challenge_action) |action| {
-                switch (action) {
-                    .failover => {
-                        std.log.warn("[SENTINEL] Anti-bot challenge on {s} ('{s}'). Closing challenged tabs and cooling down browser.", .{ b.name, first_challenge_title });
-                        if (self.watchdog_service) |wd| {
-                            wd.setBrowserCooldown(b.target_port, self.cfg.watchdog.cooldown_seconds);
-                        }
-                        for (parsed.value) |target| {
-                            if (std.mem.eql(u8, target.type, "page") and isChallenge(target.title, target.url)) {
-                                if (blank_page_count == 0 or page_count <= self.cfg.reaper.keep_minimum_tabs) {
-                                    if (openBlankAnchorTab(self.allocator, b.target_host, b.target_port)) {
-                                        page_count += 1;
-                                        blank_page_count += 1;
-                                    }
-                                }
-                                if (page_count > self.cfg.reaper.keep_minimum_tabs) {
-                                    if (closeTargetTab(self.allocator, b.target_host, b.target_port, target.id)) {
-                                        page_count -= 1;
-                                        if (isBlankUrl(target.url)) {
-                                            if (blank_page_count > 0) blank_page_count -= 1;
-                                        } else {
-                                            if (non_blank_tab_count > 0) non_blank_tab_count -= 1;
-                                        }
-                                        self.mutex.lock();
-                                        removeTrackedTab(&status.tracked_tabs, target.id);
-                                        self.mutex.unlock();
-                                    }
-                                }
+            const action = self.recordChallengeEvent(idx, first_challenge_id, first_challenge_title, first_challenge_url);
+            if (action == .failover) {
+                std.log.warn("[SENTINEL] Anti-bot challenge on {s} ('{s}'). Closing challenged tabs and cooling down browser.", .{ b.name, first_challenge_title });
+                for (parsed.value) |target| {
+                    if (std.mem.eql(u8, target.type, "page") and isChallenge(target.title, target.url)) {
+                        if (blank_page_count == 0 or page_count <= self.cfg.reaper.keep_minimum_tabs) {
+                            if (openBlankAnchorTab(self.allocator, b.target_host, b.target_port)) {
+                                page_count += 1;
+                                blank_page_count += 1;
                             }
                         }
-                    },
-                    .cooldown => |sec| {
-                        std.log.warn("[SENTINEL] Anti-bot challenge on {s}. Cooling down browser for {d}s.", .{ b.name, sec });
-                        if (self.watchdog_service) |wd| {
-                            wd.setBrowserCooldown(b.target_port, sec);
+                        if (page_count > self.cfg.reaper.keep_minimum_tabs) {
+                            if (closeTargetTab(self.allocator, b.target_host, b.target_port, target.id)) {
+                                page_count -= 1;
+                                if (isBlankUrl(target.url)) {
+                                    if (blank_page_count > 0) blank_page_count -= 1;
+                                } else {
+                                    if (non_blank_tab_count > 0) non_blank_tab_count -= 1;
+                                }
+                                self.mutex.lock();
+                                removeTrackedTab(&status.tracked_tabs, target.id);
+                                self.mutex.unlock();
+                            }
                         }
-                    },
-                    .notify_only, .ignore => {},
+                    }
                 }
             }
+        } else if (was_challenged) {
+            _ = self.clearChallengeHold(b.name);
         }
 
         self.mutex.lock();
@@ -510,7 +638,11 @@ pub const ReaperService = struct {
 
         // Tab Hygiene: reclaim extra blank tabs AND idle orphaned non-blank tabs on managed browsers
         if (self.cfg.reaper.enabled) {
-            const ws_active = status.active_ws_count.load(.acquire);
+            self.mutex.lock();
+            const hold_until = status.human_hold_until;
+            self.mutex.unlock();
+            const raw_ws_active = status.active_ws_count.load(.acquire);
+            const ws_active = if (now < hold_until) @max(raw_ws_active, 1) else raw_ws_active;
             const blank_grace: i64 = @as(i64, self.cfg.reaper.blank_tab_grace_seconds);
             const orphan_grace: i64 = @as(i64, self.cfg.reaper.orphan_tab_grace_seconds);
 
@@ -641,23 +773,28 @@ pub const ReaperService = struct {
             self.mutex.unlock();
         }
 
-        // Process Hygiene: auto-cull idle managed browser when no WS/bridge clients are active
+        // Process Hygiene: auto-cull idle managed browser when no WS/bridge clients or human challenge holds are active
         const cull_now = time.getTimestamp();
-        const ws_count = status.active_ws_count.load(.acquire);
+        const raw_ws_count = status.active_ws_count.load(.acquire);
         self.mutex.lock();
         const healthy_snapshot = status.is_healthy;
         const last_active_snapshot = status.last_active_time;
+        const human_hold_snapshot = status.human_hold_until;
         self.mutex.unlock();
+        const effective_ws_for_cull = if (cull_now < human_hold_snapshot) @max(raw_ws_count, 1) else raw_ws_count;
 
         if (shouldCullIdleBrowser(
             self.cfg.watchdog.idle_timeout_seconds,
             healthy_snapshot,
-            ws_count,
+            effective_ws_for_cull,
             last_active_snapshot,
             cull_now,
         )) {
             const idle_limit = @as(i64, self.cfg.watchdog.idle_timeout_seconds);
             if (launcher.stopBrowser(self.allocator, b)) {
+                self.mutex.lock();
+                status.cull_count += 1;
+                self.mutex.unlock();
                 self.markStopped(idx);
                 if (self.watchdog_service) |wd| {
                     wd.setBrowserDesired(b.target_port, false);

@@ -157,7 +157,7 @@ In addition to JavaScript validation, `cdp-sup` includes comprehensive native un
 
 ### Running Zig Tests
 ```bash
-# Build and run all 54 native unit & Tier 1 CDP conformance tests directly:
+# Build and run all 59 native unit & Tier 1 CDP conformance tests directly:
 zig build build-test && ./zig-out/bin/test
 
 # Or run via the Zig test runner:

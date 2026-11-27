@@ -433,25 +433,22 @@ const GatewayHarness = struct {
         };
         errdefer cfg.deinit(allocator);
 
-        var script_engine = try script.ScriptEngine.init(allocator, "");
-        errdefer script_engine.deinit();
-
-        var reaper_service = try reaper.ReaperService.init(allocator, cfg, null, &script_engine);
-        errdefer reaper_service.deinit();
-        reaper_service.statuses[0].is_healthy = true;
-        reaper_service.statuses[1].is_healthy = true;
-
         const self = try allocator.create(GatewayHarness);
-        self.* = .{
-            .allocator = allocator,
-            .gw_port = gw_port,
-            .mock_a = mock_a,
-            .mock_b = mock_b,
-            .cfg = cfg,
-            .script_engine = script_engine,
-            .reaper_service = reaper_service,
-            .server = undefined,
-        };
+        errdefer allocator.destroy(self);
+
+        self.allocator = allocator;
+        self.gw_port = gw_port;
+        self.mock_a = mock_a;
+        self.mock_b = mock_b;
+        self.cfg = cfg;
+        self.script_engine = try script.ScriptEngine.init(allocator, "");
+        errdefer self.script_engine.deinit();
+
+        self.reaper_service = try reaper.ReaperService.init(allocator, self.cfg, null, &self.script_engine);
+        errdefer self.reaper_service.deinit();
+        self.reaper_service.statuses[0].is_healthy = true;
+        self.reaper_service.statuses[1].is_healthy = true;
+
         self.server = status.StatusServer.init(
             allocator,
             self.cfg,
@@ -667,4 +664,35 @@ test "CDP Compliance: concurrent /devtools/page/new creates isolated auto-closin
     time.sleepMs(20);
     try testing.expectEqual(@as(usize, 1), h.mock_a.targetCount());
     try testing.expectEqual(@as(usize, 2), h.mock_a.close_hits.load(.acquire));
+}
+
+
+test "CDP Compliance: /challenge triggers await_human hold, /resolve clears, and /metrics reports counters" {
+    const h = try GatewayHarness.init(testing.allocator);
+    defer h.deinit();
+
+    try h.mock_a.seedTarget("CHAL_TAB_1");
+
+    var r_chal = try rawHttpRequest(
+        testing.allocator,
+        h.gw_port,
+        "POST",
+        "/challenge?browser=browser_a&tab_id=CHAL_TAB_1&title=Security%20Check&url=https://example.com",
+        "",
+    );
+    defer r_chal.deinit();
+    try testing.expectEqual(@as(u16, 200), r_chal.status_code);
+    try testing.expect(std.mem.indexOf(u8, r_chal.body, "\"browser\":\"browser_a\"") != null);
+    try testing.expectEqual(@as(usize, 1), h.reaper_service.statuses[0].challenge_count);
+
+    var r_metrics = try rawHttpRequest(testing.allocator, h.gw_port, "GET", "/metrics", "");
+    defer r_metrics.deinit();
+    try testing.expectEqual(@as(u16, 200), r_metrics.status_code);
+    try testing.expect(std.mem.indexOf(u8, r_metrics.body, "cdp_sup_browser_challenges_total{browser=\"browser_a\"") != null);
+
+    var r_res = try rawHttpRequest(testing.allocator, h.gw_port, "POST", "/resolve?browser=browser_a", "");
+    defer r_res.deinit();
+    try testing.expectEqual(@as(u16, 200), r_res.status_code);
+    try testing.expect(std.mem.indexOf(u8, r_res.body, "\"cleared_count\":1") != null);
+    try testing.expect(!h.reaper_service.statuses[0].challenge_detected);
 }

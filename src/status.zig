@@ -231,6 +231,11 @@ pub const StatusServer = struct {
         router.get("/cull", handleCull, .{});
         router.post("/sleep", handleCull, .{});
         router.get("/sleep", handleCull, .{});
+        router.post("/resolve", handleResolve, .{});
+        router.get("/resolve", handleResolve, .{});
+        router.post("/challenge", handleChallengeReport, .{});
+        router.get("/challenge", handleChallengeReport, .{});
+        router.get("/metrics", handleMetrics, .{});
         router.get("/json/version", handleJsonVersion, .{});
         router.get("/json", handleJsonList, .{});
         router.get("/json/list", handleJsonList, .{});
@@ -1176,7 +1181,14 @@ pub const StatusServer = struct {
     }
 
     fn sendJsonStatus(self: *StatusServer, res: *httpz.Response) !void {
-        const uptime = time.getTimestamp() - self.start_time;
+        const now = time.getTimestamp();
+        const uptime = now - self.start_time;
+
+        var pids: [64]u32 = @splat(0);
+        const max_p = @min(self.cfg.browsers.len, pids.len);
+        for (self.cfg.browsers[0..max_p], 0..) |b, bi| {
+            pids[bi] = launcher.getSupervisedPid(self.allocator, b);
+        }
 
         var json_buf = std.ArrayList(u8).empty;
         defer json_buf.deinit(self.allocator);
@@ -1198,16 +1210,29 @@ pub const StatusServer = struct {
         for (self.reaper_service.statuses, 0..) |*st, i| {
             const comma = if (i + 1 < self.reaper_service.statuses.len) "," else "";
             const in_cooldown = if (self.watchdog_service) |wd| wd.isBrowserInCooldown(st.target_port) else false;
+            const awaiting_human = now < st.human_hold_until;
+            const hold_rem: i64 = if (awaiting_human) (st.human_hold_until - now) else 0;
+            const pid_val: u32 = if (i < pids.len) pids[i] else 0;
+            const spawns = launcher.getSpawnCount(st.target_port);
+
             try json_buf.print(self.allocator,
                 \\    {{
                 \\      "name": "{s}",
                 \\      "listen_port": {d},
                 \\      "target_port": {d},
+                \\      "pid": {d},
                 \\      "healthy": {},
                 \\      "in_cooldown": {},
+                \\      "awaiting_human": {},
+                \\      "human_hold_remaining_seconds": {d},
                 \\      "tab_count": {d},
                 \\      "active_ws_count": {d},
                 \\      "challenge_detected": {},
+                \\      "spawn_count": {d},
+                \\      "cull_count": {d},
+                \\      "challenge_count": {d},
+                \\      "request_count": {d},
+                \\      "error_count": {d},
                 \\      "product": "{s}",
                 \\      "user_agent": "{s}"
                 \\    }}{s}
@@ -1215,11 +1240,19 @@ pub const StatusServer = struct {
                 st.name,
                 st.listen_port,
                 st.target_port,
+                pid_val,
                 st.is_healthy,
                 in_cooldown,
+                awaiting_human,
+                hold_rem,
                 st.tab_count,
                 st.active_ws_count.load(.acquire),
                 st.challenge_detected,
+                spawns,
+                st.cull_count,
+                st.challenge_count,
+                st.request_count,
+                st.error_count,
                 st.getProduct(),
                 st.getUserAgent(),
                 comma,
@@ -1236,6 +1269,127 @@ pub const StatusServer = struct {
 
     fn handleStatus(self: *StatusServer, _: *httpz.Request, res: *httpz.Response) !void {
         try self.sendJsonStatus(res);
+    }
+
+    fn handleMetrics(self: *StatusServer, _: *httpz.Request, res: *httpz.Response) !void {
+        const now = time.getTimestamp();
+        const uptime = now - self.start_time;
+
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(self.allocator);
+
+        try buf.print(self.allocator, "cdp_sup_uptime_seconds {d}\n", .{uptime});
+
+        self.reaper_service.mutex.lock();
+        defer self.reaper_service.mutex.unlock();
+
+        for (self.reaper_service.statuses) |*st| {
+            const in_cooldown = if (self.watchdog_service) |wd| wd.isBrowserInCooldown(st.target_port) else false;
+            const awaiting_human = now < st.human_hold_until;
+            const spawns = launcher.getSpawnCount(st.target_port);
+            const ws = st.active_ws_count.load(.acquire);
+            try buf.print(self.allocator,
+                \\cdp_sup_browser_healthy{{browser="{s}",port="{d}"}} {d}
+                \\cdp_sup_browser_in_cooldown{{browser="{s}",port="{d}"}} {d}
+                \\cdp_sup_browser_awaiting_human{{browser="{s}",port="{d}"}} {d}
+                \\cdp_sup_browser_tabs{{browser="{s}",port="{d}"}} {d}
+                \\cdp_sup_browser_active_ws{{browser="{s}",port="{d}"}} {d}
+                \\cdp_sup_browser_spawns_total{{browser="{s}",port="{d}"}} {d}
+                \\cdp_sup_browser_culls_total{{browser="{s}",port="{d}"}} {d}
+                \\cdp_sup_browser_challenges_total{{browser="{s}",port="{d}"}} {d}
+                \\cdp_sup_browser_requests_total{{browser="{s}",port="{d}"}} {d}
+                \\cdp_sup_browser_errors_total{{browser="{s}",port="{d}"}} {d}
+                \\
+            , .{
+                st.name, st.target_port, @as(u8, if (st.is_healthy) 1 else 0),
+                st.name, st.target_port, @as(u8, if (in_cooldown) 1 else 0),
+                st.name, st.target_port, @as(u8, if (awaiting_human) 1 else 0),
+                st.name, st.target_port, st.tab_count,
+                st.name, st.target_port, ws,
+                st.name, st.target_port, spawns,
+                st.name, st.target_port, st.cull_count,
+                st.name, st.target_port, st.challenge_count,
+                st.name, st.target_port, st.request_count,
+                st.name, st.target_port, st.error_count,
+            });
+        }
+
+        res.status = 200;
+        res.content_type = .TEXT;
+        res.headers.add("Access-Control-Allow-Origin", "*");
+        res.body = try res.arena.dupe(u8, buf.items);
+    }
+
+    fn handleResolve(self: *StatusServer, req: *httpz.Request, res: *httpz.Response) !void {
+        const query = req.query() catch null;
+        const target_name = if (query) |q| q.get("browser") else null;
+
+        const cleared = self.reaper_service.clearChallengeHold(target_name);
+        var json_buf = std.ArrayList(u8).empty;
+        defer json_buf.deinit(self.allocator);
+        try json_buf.print(self.allocator,
+            \\{{"status":"resolved","cleared_count":{d}}}
+        , .{cleared});
+
+        res.status = 200;
+        res.content_type = .JSON;
+        res.headers.add("Access-Control-Allow-Origin", "*");
+        res.body = try res.arena.dupe(u8, json_buf.items);
+    }
+
+    fn handleChallengeReport(self: *StatusServer, req: *httpz.Request, res: *httpz.Response) !void {
+        const query = req.query() catch null;
+        const target_name = if (query) |q| q.get("browser") else null;
+        const tab_id = if (query) |q| (q.get("tab_id") orelse "") else "";
+        const title = if (query) |q| (q.get("title") orelse "Challenge Reported") else "Challenge Reported";
+        const url = if (query) |q| (q.get("url") orelse "") else "";
+
+        var chosen_idx: ?usize = null;
+        if (target_name) |tn| {
+            for (self.cfg.browsers, 0..) |b, i| {
+                if (std.mem.eql(u8, b.name, tn)) {
+                    chosen_idx = i;
+                    break;
+                }
+            }
+        } else if (self.reaper_service.statuses.len > 0) {
+            var best_idx: usize = 0;
+            var best_active: i64 = -1;
+            self.reaper_service.mutex.lock();
+            for (self.reaper_service.statuses, 0..) |*st, i| {
+                if (st.is_healthy and st.last_active_time >= best_active) {
+                    best_active = st.last_active_time;
+                    best_idx = i;
+                }
+            }
+            self.reaper_service.mutex.unlock();
+            chosen_idx = best_idx;
+        }
+
+        const idx = chosen_idx orelse {
+            res.status = 404;
+            res.content_type = .JSON;
+            res.body = "{\"status\":\"error\",\"message\":\"No matching browser\"}";
+            return;
+        };
+
+        const action = self.reaper_service.recordChallengeEvent(idx, tab_id, title, url);
+        const now = time.getTimestamp();
+        self.reaper_service.mutex.lock();
+        const awaiting_human = now < self.reaper_service.statuses[idx].human_hold_until;
+        const b_name = self.reaper_service.statuses[idx].name;
+        self.reaper_service.mutex.unlock();
+
+        var json_buf = std.ArrayList(u8).empty;
+        defer json_buf.deinit(self.allocator);
+        try json_buf.print(self.allocator,
+            \\{{"status":"ok","browser":"{s}","action":"{s}","awaiting_human":{}}}
+        , .{ b_name, @tagName(action), awaiting_human });
+
+        res.status = 200;
+        res.content_type = .JSON;
+        res.headers.add("Access-Control-Allow-Origin", "*");
+        res.body = try res.arena.dupe(u8, json_buf.items);
     }
 
     fn handleRotate(self: *StatusServer, req: *httpz.Request, res: *httpz.Response) !void {
@@ -1381,18 +1535,22 @@ pub const StatusServer = struct {
             const st_non_blank = st.non_blank_tab_count;
             const st_ws = st.active_ws_count.load(.acquire);
             const st_last_active = st.last_active_time;
+            const st_human_hold = st.human_hold_until;
             self.reaper_service.mutex.unlock();
 
             const is_running = st_healthy or launcher.isBrowserHealthy(self.allocator, b.target_host, b.target_port);
             if (!is_running) continue;
 
-            if (!force and (st_tabs > 1 or st_non_blank > 0 or st_ws > 0)) continue;
+            if (!force and (st_tabs > 1 or st_non_blank > 0 or st_ws > 0 or now < st_human_hold)) continue;
 
             if (idle_threshold > 0 and st_last_active > 0 and (now - st_last_active < idle_threshold)) {
                 continue;
             }
 
             if (launcher.stopBrowser(self.allocator, b)) {
+                self.reaper_service.mutex.lock();
+                self.reaper_service.statuses[i].cull_count += 1;
+                self.reaper_service.mutex.unlock();
                 self.reaper_service.markStopped(i);
                 self.guid_map.prunePort(b.target_port, self.allocator);
                 if (self.watchdog_service) |wd| {

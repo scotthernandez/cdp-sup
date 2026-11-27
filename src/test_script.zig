@@ -456,3 +456,34 @@ test "ScriptEngine: evalShouldReapDetailed passes full tab and browser context" 
     });
     try testing.expect(!keep_active);
 }
+
+
+test "ScriptEngine: redactSecretUrl masks Gotify tokens and Telegram bot tokens" {
+    var buf1: [256]u8 = undefined;
+    const g = script.redactSecretUrl("http://127.0.0.1/message?token=SUPERSECRET123&priority=8", &buf1);
+    try testing.expectEqualStrings("http://127.0.0.1/message?token=<REDACTED>&priority=8", g);
+
+    var buf2: [256]u8 = undefined;
+    const t = script.redactSecretUrl("https://api.telegram.org/bot999999:AAFakeSecretToken/sendMessage", &buf2);
+    try testing.expectEqualStrings("https://api.telegram.org/bot<REDACTED>/sendMessage", t);
+}
+
+test "ScriptEngine: parseDotEnvContent populates env() and process.env" {
+    const allocator = testing.allocator;
+    script.clearDotEnv();
+    defer script.clearDotEnv();
+
+    script.parseDotEnvContent(
+        \\# Sample comment
+        \\CDP_HOST_LABEL="test-host"
+        \\export CDP_CHALLENGE_MODE='await_human'
+        \\CDP_HOLD_SECONDS=420 # inline comment
+    );
+
+    var engine = try script.ScriptEngine.init(allocator, "");
+    defer engine.deinit();
+
+    const action = engine.evalChallengeDetailed("chrome", 9222, "TAB1", "Just a moment...", "https://example.com", "cloudflare");
+    try testing.expect(action == .await_human);
+    try testing.expectEqual(@as(u32, 420), action.await_human);
+}

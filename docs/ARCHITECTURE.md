@@ -262,6 +262,8 @@ Provides operational visibility into the browser pool.
   ```
 - **`/cull` (alias `/sleep`)**: `GET` or `POST` endpoint to reclaim idle browsers (`?browser=name`, `?force=true`, `?idle_seconds=N`), respecting active WebSocket and non-blank tab guards unless `force=true`.
 - **`/rotate`**: `GET` or `POST` endpoint to stop and cycle a browser instance (`?browser=name` optional).
+- **`/challenge`** & **`/resolve`**: External challenge reporting (`await_human` hold trigger) and manual resolution/unlock endpoints.
+- **`/metrics`**: Prometheus exposition metrics for health, tabs, WebSockets, spawns, culls, and challenges.
 
 ---
 

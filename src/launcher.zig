@@ -11,23 +11,50 @@ const sync = @import("sync.zig");
 const PortLockSlot = struct {
     port: u16 = 0,
     mutex: sync.Mutex = .{},
+    unmanaged_warned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    spawn_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 };
 
 var port_lock_table_mutex: sync.Mutex = .{};
 var port_lock_slots: [64]PortLockSlot = @splat(.{});
 
-fn acquirePortMutex(port: u16) *sync.Mutex {
+fn getPortSlot(port: u16) *PortLockSlot {
     port_lock_table_mutex.lock();
     defer port_lock_table_mutex.unlock();
 
     for (&port_lock_slots) |*slot| {
-        if (slot.port == port) return &slot.mutex;
+        if (slot.port == port) return slot;
         if (slot.port == 0) {
             slot.port = port;
-            return &slot.mutex;
+            return slot;
         }
     }
-    return &port_lock_slots[0].mutex;
+    return &port_lock_slots[0];
+}
+
+fn acquirePortMutex(port: u16) *sync.Mutex {
+    return &getPortSlot(port).mutex;
+}
+
+pub fn getSpawnCount(port: u16) usize {
+    return getPortSlot(port).spawn_count.load(.acquire);
+}
+
+pub fn getSupervisedPid(allocator: std.mem.Allocator, b_conf: config.BrowserConfig) u32 {
+    const resolved_dir = resolveUserDataDir(allocator, b_conf.user_data_dir) catch return 0;
+    defer allocator.free(resolved_dir);
+    const pid = readPidFile(allocator, resolved_dir) orelse return 0;
+    return if (isPidAlive(pid)) pid else 0;
+}
+
+pub fn appendUniqueArg(argv: *std.ArrayList([]const u8), allocator: std.mem.Allocator, arg: []const u8) !void {
+    if (arg.len == 0) return;
+    if (argv.items.len > 1) {
+        for (argv.items[1..]) |existing| {
+            if (std.mem.eql(u8, existing, arg)) return;
+        }
+    }
+    try argv.append(allocator, arg);
 }
 
 pub fn fileExists(path: []const u8) bool {
@@ -163,12 +190,22 @@ fn terminateSupervisedPid(pid: u32) void {
             defer _ = win_k32.CloseHandle(handle);
             _ = win_k32.TerminateProcess(handle, 1);
         }
+        var wait_i: usize = 0;
+        while (wait_i < 10 and isPidAlive(pid)) : (wait_i += 1) {
+            time.sleepMs(100);
+        }
     } else {
         _ = posix_c.kill(@intCast(pid), 15); // SIGTERM
-        time.sleepMs(500);
+        var wait_i: usize = 0;
+        while (wait_i < 15 and isPidAlive(pid)) : (wait_i += 1) {
+            time.sleepMs(100);
+        }
         if (isPidAlive(pid)) {
             _ = posix_c.kill(@intCast(pid), 9); // SIGKILL
-            time.sleepMs(200);
+            var kill_wait: usize = 0;
+            while (kill_wait < 10 and isPidAlive(pid)) : (kill_wait += 1) {
+                time.sleepMs(100);
+            }
         }
     }
 }
@@ -229,7 +266,9 @@ pub fn deletePidFile(data_dir: []const u8) void {
 }
 
 pub fn isProcessAdoptable(allocator: std.mem.Allocator, b_conf: config.BrowserConfig) bool {
+    const slot = getPortSlot(b_conf.target_port);
     if (!isBrowserHealthy(allocator, b_conf.target_host, b_conf.target_port)) {
+        slot.unmanaged_warned.store(false, .release);
         return false;
     }
 
@@ -238,11 +277,14 @@ pub fn isProcessAdoptable(allocator: std.mem.Allocator, b_conf: config.BrowserCo
 
     // Ownership anchor: must have a cdp-sup.pid file pointing to a currently living process
     const pid = readPidFile(allocator, resolved_dir) orelse {
-        std.log.info("[LAUNCHER] Browser on port {d} is running without cdp-sup.pid anchor; will NOT be adopted (unmanaged)", .{b_conf.target_port});
+        if (!slot.unmanaged_warned.swap(true, .acq_rel)) {
+            std.log.info("[LAUNCHER] Browser on port {d} is running without cdp-sup.pid anchor; will NOT be adopted (unmanaged)", .{b_conf.target_port});
+        }
         return false;
     };
 
     if (isPidAlive(pid)) {
+        slot.unmanaged_warned.store(false, .release);
         return true;
     }
 
@@ -310,22 +352,22 @@ pub fn launchBrowser(
     defer argv.deinit(allocator);
 
     try argv.append(allocator, exe_path);
-    try argv.append(allocator, port_arg);
-    try argv.append(allocator, "--remote-debugging-address=0.0.0.0");
-    try argv.append(allocator, "--remote-allow-origins=*");
-    try argv.append(allocator, data_dir_arg);
+    try appendUniqueArg(&argv, allocator, port_arg);
+    try appendUniqueArg(&argv, allocator, "--remote-debugging-address=0.0.0.0");
+    try appendUniqueArg(&argv, allocator, "--remote-allow-origins=*");
+    try appendUniqueArg(&argv, allocator, data_dir_arg);
 
     if (launch_res.flags.len > 0) {
         for (launch_res.flags) |flag| {
-            try argv.append(allocator, flag);
+            try appendUniqueArg(&argv, allocator, flag);
         }
     } else {
-        try argv.append(allocator, "--no-first-run");
-        try argv.append(allocator, "--no-default-browser-check");
+        try appendUniqueArg(&argv, allocator, "--no-first-run");
+        try appendUniqueArg(&argv, allocator, "--no-default-browser-check");
     }
 
     for (b_conf.extra_args) |arg| {
-        try argv.append(allocator, arg);
+        try appendUniqueArg(&argv, allocator, arg);
     }
 
     // Prevent session-crashed bubbles and background renderer throttling/discarding
@@ -337,11 +379,11 @@ pub fn launchBrowser(
     };
     for (managed_defaults) |d| {
         if (!hasFlagPrefix(argv.items, d.prefix)) {
-            try argv.append(allocator, d.flag);
+            try appendUniqueArg(&argv, allocator, d.flag);
         }
     }
 
-    try argv.append(allocator, "about:blank");
+    try appendUniqueArg(&argv, allocator, "about:blank");
 
     std.log.info("[LAUNCHER] Spawning {s} on port {d} (Profile: {s})...", .{ b_conf.name, b_conf.target_port, final_data_dir });
 
@@ -430,6 +472,10 @@ pub fn launchBrowser(
         }
     }
 
+    const slot = getPortSlot(b_conf.target_port);
+    _ = slot.spawn_count.fetchAdd(1, .acq_rel);
+    slot.unmanaged_warned.store(false, .release);
+
     std.log.info("[LAUNCHER] {s} spawned successfully", .{b_conf.name});
 }
 
@@ -456,7 +502,7 @@ pub fn ensureRunning(
     try launchBrowser(allocator, b_conf, s_engine, is_restart);
 
     var attempts: usize = 0;
-    while (attempts < 25) : (attempts += 1) {
+    while (attempts < 60) : (attempts += 1) {
         time.sleepMs(200);
         if (isBrowserHealthy(allocator, b_conf.target_host, b_conf.target_port)) {
             std.log.info("[LAUNCHER] {s} port {d} is now healthy and accepting connections.", .{ b_conf.name, b_conf.target_port });
@@ -534,27 +580,31 @@ pub fn stopBrowser(allocator: std.mem.Allocator, b_conf: config.BrowserConfig) b
 
     if (graceful_sent) {
         var attempts: usize = 0;
-        while (attempts < 20) : (attempts += 1) {
+        while (attempts < 25) : (attempts += 1) {
             time.sleepMs(100);
-            if (!isBrowserHealthy(allocator, b_conf.target_host, b_conf.target_port)) {
-                std.log.info("[LAUNCHER] Browser '{s}' (port {d}) stopped successfully via Browser.close", .{ b_conf.name, b_conf.target_port });
+            const pid_exited = if (tracked_pid) |pid| !isPidAlive(pid) else true;
+            const port_down = !isBrowserHealthy(allocator, b_conf.target_host, b_conf.target_port);
+            if (pid_exited and port_down) {
+                std.log.info("[LAUNCHER] Browser '{s}' (port {d}) stopped cleanly via Browser.close", .{ b_conf.name, b_conf.target_port });
                 if (resolved_dir) |d| deletePidFile(d);
                 return true;
             }
         }
     }
 
-    // Fallback: terminate only the tracked supervised PID from cdp-sup.pid
+    // Fallback: terminate only the tracked supervised PID from cdp-sup.pid;
+    // never delete cdp-sup.pid while the process itself is still alive.
     if (tracked_pid) |pid| {
         if (isPidAlive(pid)) {
-            std.log.warn("[LAUNCHER] Graceful Browser.close did not exit '{s}' (PID {d}); terminating tracked PID", .{ b_conf.name, pid });
+            std.log.warn("[LAUNCHER] Graceful Browser.close left '{s}' PID {d} alive; terminating supervised PID", .{ b_conf.name, pid });
             terminateSupervisedPid(pid);
-            time.sleepMs(300);
+        }
+        if (isPidAlive(pid)) {
+            std.log.err("[LAUNCHER] Supervised PID {d} for '{s}' failed to exit; retaining cdp-sup.pid", .{ pid, b_conf.name });
+            return false;
         }
         if (resolved_dir) |d| deletePidFile(d);
-        if (!isBrowserHealthy(allocator, b_conf.target_host, b_conf.target_port)) {
-            return true;
-        }
+        return !isBrowserHealthy(allocator, b_conf.target_host, b_conf.target_port);
     }
 
     return false;

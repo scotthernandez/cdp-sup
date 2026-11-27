@@ -106,6 +106,8 @@ Supported flags (from [`src/main.zig`](src/main.zig)):
 | :--- | :--- |
 | `-c, --config <PATH>` | Path to `config.js` or a modular configuration directory (default: `./config.js`). |
 | `-b, --bind <IP>` | IP address to bind bridges and the gateway (default: `0.0.0.0`). |
+| `-l, --log-file <PATH>` | Append clean UTF-8 logs directly to `<PATH>`. |
+| `-e, --env-file <PATH>` | Load `KEY=VALUE` environment variables (e.g. notification tokens) from `<PATH>`. |
 | `--idle-timeout <SEC>` | Auto-cull idle browsers after `SEC` seconds (default: `300`, `0` = disabled). |
 | `--init`, `--init-rules` | Generate default `config.js` in the current directory. |
 | `--test`, `--test-rules [PATH]` | Validate and dry-run configuration (default: `./config.js`). |
@@ -139,6 +141,9 @@ Launch alongside a virtual display (`Xvfb`) or inside a container exposing `:922
 | `/status`, `/` | `GET` | JSON status report (`uptime_seconds`, `healthy`, `in_cooldown`, `tab_count`, `active_ws_count`, `challenge_detected`, `product`, `user_agent`). |
 | `/cull`, `/sleep` | `POST` / `GET` | Culls idle browsers on demand (`?browser=<name>`, `?force=true`, `?idle_seconds=300`). Respects active WS and non-blank tab guards unless `force=true`. |
 | `/rotate` | `POST` / `GET` | Stops and rotates a browser instance (`?browser=<name>` optional). |
+| `/challenge` | `POST` / `GET` | Reports a detected challenge immediately (`?browser=`, `?url=`, `?title=`, `?tab_id=`). |
+| `/resolve` | `POST` / `GET` | Clears human-hold challenge locks and cooldown (`?browser=<name>` optional). |
+| `/metrics` | `GET` | Prometheus-formatted browser pool counters and gauges. |
 | `/json/version` | `GET` | Chrome-compliant browser metadata & gateway `/devtools/browser/<guid>` URL (`?domain=`, `?session=`, optional `?target=page`). |
 | `/json`, `/json/list` | `GET` | Proxies `/json/list` with rewritten gateway `ws://` and `devtoolsFrontendUrl` `ws=` URLs. |
 | `/json/new` | `GET` / `PUT` / `POST` | Translates to upstream `PUT /json/new`, strips gateway hints (`?domain=`, `?session=`), and indexes target ID. |
@@ -154,7 +159,7 @@ Launch alongside a virtual display (`Xvfb`) or inside a container exposing `:922
 
 ## Testing & Verification
 
-- **54 Native Zig Unit & Tier 1 CDP Conformance Tests**: Cover configuration topology, socket piping, HTTP parsing, QuickJS cross-thread stack-top updates, watchdog cooldowns, blank-tab anchor protection, active WebSocket idle-cull guards, and full hermetic `devtools_http_handler` / `/devtools/page/new` conformance in [`src/test_cdp_compliance.zig`](src/test_cdp_compliance.zig). Every exported module is checked via `std.testing.refAllDecls(@This())` in [`src/root.zig`](src/root.zig).
+- **59 Native Zig Unit & Tier 1 CDP Conformance Tests**: Cover configuration topology, socket piping, HTTP parsing, QuickJS cross-thread stack-top updates, watchdog cooldowns, blank-tab anchor protection, active WebSocket idle-cull guards, and full hermetic `devtools_http_handler` / `/devtools/page/new` conformance in [`src/test_cdp_compliance.zig`](src/test_cdp_compliance.zig). Every exported module is checked via `std.testing.refAllDecls(@This())` in [`src/root.zig`](src/root.zig).
 - **Tier 2 Live Multi-Framework E2E Suite (`tests/cdp_compliance_e2e.mjs`)**: Verifies live headless Chromium against Playwright (`connectOverCDP`), Puppeteer (`User-Agent: node` + `browserURL`), raw flattened CDP multiplexing, concurrent `/devtools/page/new` isolation/cleanup, and `/cull` lazy wake cycles in GitHub Actions CI.
 - **CLI Dry-Run Validation (`--test`)**:
   ```bash
