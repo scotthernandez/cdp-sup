@@ -144,11 +144,23 @@ Returns:
 curl http://127.0.0.1:9220/json/list
 ```
 
-### Connect Direct WebSocket Session
+### Connect Browser-Level WebSocket Session
 ```bash
-# Obtain webSocketDebuggerUrl from /json/version
+# Obtain Chrome-compliant /devtools/browser/<guid> webSocketDebuggerUrl
 curl http://127.0.0.1:9220/json/version
 # Connect via ws://127.0.0.1:9220/devtools/browser/<guid>
+```
+
+### Lightweight Ephemeral Page Session (No `Target.attachToTarget` Boilerplate)
+Simple scripts or LLM agents that only want to send top-level `Page.*` / `Runtime.*` commands to a private tab can connect directly to `/devtools/page/new`. `cdp-sup` wakes an idle browser if needed, opens a dedicated isolated tab, bridges commands directly, and closes the tab automatically when the WebSocket disconnects (append `?keep=1` to keep it open):
+```javascript
+import WebSocket from 'ws';
+
+const ws = new WebSocket('ws://127.0.0.1:9220/devtools/page/new?domain=target-site.com');
+ws.once('open', () => {
+  ws.send(JSON.stringify({ id: 1, method: 'Page.navigate', params: { url: 'https://example.com' } }));
+});
+// Closing `ws` automatically closes the allocated tab.
 ```
 
 ---

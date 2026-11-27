@@ -42,10 +42,10 @@ flowchart TD
    - Single CDP entry point (`http://127.0.0.1:9220/json/version`) with domain/session affinity (`?domain=`, `?session=`) and least-tabs or round-robin routing.
    - Automatic health checks and failover across configured browsers.
    - Detached WebSocket bidirectional pumps (`runWsPump`) with TCP half-close so long-lived CDP sessions never pin HTTP worker threads.
-2. **Client Target Negotiation**:
-   - Requests with `Playwright` or `Puppeteer` User-Agent headers automatically receive a `/devtools/browser/<guid>` target.
-   - Direct CDP scripts and agents receive a `/devtools/page/<id>` target (auto-opening one if needed).
-   - Override explicitly anytime via `?target=browser` or `?target=page`.
+2. **Spec-Compliant Target Routing & Ephemeral Pages**:
+   - `/json/version` always returns a Chrome-compliant `/devtools/browser/<guid>` target regardless of HTTP `User-Agent`, with zero unintended tab mutations (`?target=page` opt-in still available for legacy scripts).
+   - Lightweight single-tab agents can connect directly to `ws://<HOST>:9220/devtools/page/new` to get a freshly allocated, isolated tab that auto-closes on WebSocket disconnect (`?keep=1` preserves it).
+   - Translates `GET`/`POST`/`PUT /json/new` cleanly to upstream `PUT /json/new` and resolves target IDs across multi-browser pools lazily (`resolveTargetPort`).
 3. **Zero-Config Discovery & Dynamic Ports**:
    - Automatically discovers Chromium-family browsers across Windows, Linux, and macOS, or loads custom JS config (`config.js` or an alphanumerically sorted directory).
    - Probes port availability via live socket binding checks (`canBindPort`).
@@ -139,21 +139,23 @@ Launch alongside a virtual display (`Xvfb`) or inside a container exposing `:922
 | `/status`, `/` | `GET` | JSON status report (`uptime_seconds`, `healthy`, `in_cooldown`, `tab_count`, `active_ws_count`, `challenge_detected`, `product`, `user_agent`). |
 | `/cull`, `/sleep` | `POST` / `GET` | Culls idle browsers on demand (`?browser=<name>`, `?force=true`, `?idle_seconds=300`). Respects active WS and non-blank tab guards unless `force=true`. |
 | `/rotate` | `POST` / `GET` | Stops and rotates a browser instance (`?browser=<name>` optional). |
-| `/json/version` | `GET` | Gateway browser metadata & rewritten `webSocketDebuggerUrl` (`?domain=`, `?session=`, `?target=browser\|page`). |
-| `/json`, `/json/list` | `GET` | Proxies `/json/list` with gateway WebSocket URLs. |
-| `/json/new` | `GET` / `PUT` | Opens a new tab on the selected browser and indexes its target ID. |
-| `/json/activate/:id` | `GET` / `PUT` | Brings target `:id` to foreground. |
-| `/json/close/:id` | `GET` / `POST` / `PUT` | Closes target `:id`. |
+| `/json/version` | `GET` | Chrome-compliant browser metadata & gateway `/devtools/browser/<guid>` URL (`?domain=`, `?session=`, optional `?target=page`). |
+| `/json`, `/json/list` | `GET` | Proxies `/json/list` with rewritten gateway `ws://` and `devtoolsFrontendUrl` `ws=` URLs. |
+| `/json/new` | `GET` / `PUT` / `POST` | Translates to upstream `PUT /json/new`, strips gateway hints (`?domain=`, `?session=`), and indexes target ID. |
+| `/json/activate/:id` | `GET` / `PUT` | Brings target `:id` to foreground (lazily resolves across browsers). |
+| `/json/close/:id` | `GET` / `POST` / `PUT` | Closes target `:id` across any managed browser. |
 | `/json/protocol` | `GET` | Proxies DevTools protocol schema JSON. |
-| `/devtools/browser/:id` | `WebSocket` | Stateful CDP browser-level WebSocket bridge. |
-| `/devtools/page/:id` | `WebSocket` | Stateful CDP page-level WebSocket bridge. |
+| `/devtools/browser/:id` | `WebSocket` | Stateful CDP browser-level multiplexer WebSocket bridge. |
+| `/devtools/page/new` | `WebSocket` | Ephemeral isolated page session: opens a fresh tab on connect and auto-closes it on disconnect (`?keep=1`, `?url=`). |
+| `/devtools/page/:id` | `WebSocket` | Stateful CDP page-level WebSocket bridge for an existing target. |
 | `http://<HOST_IP>:<BROWSER_PORT>` | `HTTP / WS` | Direct 1:1 transparent TCP bridge per browser (with on-demand launch). |
 
 ---
 
 ## Testing & Verification
 
-- **46 Native Zig Unit Tests**: Cover configuration topology, socket piping, HTTP parsing, QuickJS cross-thread stack-top updates, watchdog cooldowns, blank-tab anchor protection, and active WebSocket idle-cull guards. Every exported module is analyzed at compile time via `std.testing.refAllDecls(@This())` in [`src/root.zig`](src/root.zig).
+- **54 Native Zig Unit & Tier 1 CDP Conformance Tests**: Cover configuration topology, socket piping, HTTP parsing, QuickJS cross-thread stack-top updates, watchdog cooldowns, blank-tab anchor protection, active WebSocket idle-cull guards, and full hermetic `devtools_http_handler` / `/devtools/page/new` conformance in [`src/test_cdp_compliance.zig`](src/test_cdp_compliance.zig). Every exported module is checked via `std.testing.refAllDecls(@This())` in [`src/root.zig`](src/root.zig).
+- **Tier 2 Live Multi-Framework E2E Suite (`tests/cdp_compliance_e2e.mjs`)**: Verifies live headless Chromium against Playwright (`connectOverCDP`), Puppeteer (`User-Agent: node` + `browserURL`), raw flattened CDP multiplexing, concurrent `/devtools/page/new` isolation/cleanup, and `/cull` lazy wake cycles in GitHub Actions CI.
 - **CLI Dry-Run Validation (`--test`)**:
   ```bash
   ./zig-out/bin/cdp-sup --test

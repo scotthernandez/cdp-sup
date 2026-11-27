@@ -132,9 +132,11 @@ The gateway subsystem provides high-throughput network multiplexing between exte
 
 - **Unified HTTP & WebSocket Gateway (`src/status.zig`)**:
   - Powered by the native Zig `httpz` HTTP engine.
-  - Intercepts `/json/version`, `/json/list`, `/json/new`, `/json/activate/:id`, `/json/close/:id`, `/json/protocol`, `/devtools/browser/:id`, and `/devtools/page/:id`.
-  - Negotiates browser vs. page target URLs (`Playwright`/`Puppeteer` User-Agents receive `/devtools/browser/<guid>`; direct CDP clients receive `/devtools/page/<id>`, overridable via `?target=browser|page`).
-  - Rewrites `webSocketDebuggerUrl` from `127.0.0.1:<PORT>` to the public gateway address (`<HOST_IP>:9220`).
+  - Intercepts `/json/version`, `/json`, `/json/list`, `/json/new`, `/json/activate/:id`, `/json/close/:id`, `/json/protocol`, `/devtools/browser/:id`, `/devtools/page/new`, and `/devtools/page/:id`.
+  - Returns Chrome-compliant `/devtools/browser/<guid>` from `GET /json/version` unconditionally across all HTTP `User-Agent`s with zero unintended tab mutations (`?target=page` opt-in retained).
+  - Supports first-class ephemeral page WebSockets at `/devtools/page/new`: allocates an isolated tab via `PUT /json/new`, tracks it in `GuidMap`, and auto-closes it via `/json/close/:id` on disconnect (unless `?keep=1` is passed).
+  - Translates `GET`/`POST`/`PUT /json/new` to upstream `PUT /json/new` and strips gateway routing params (`?domain=`, `?session=`).
+  - Rewrites both `webSocketDebuggerUrl` (`ws://127.0.0.1:<PORT>/`) and `devtoolsFrontendUrl` (`ws=127.0.0.1:<PORT>/`) to `<HOST_IP>:9220` and lazily resolves target IDs across multi-browser pools (`resolveTargetPort`).
   - Verifies live `launcher.isBrowserHealthy()` during strategy fallback routing so stale health states never cause `502` errors.
   - Detaches each upgraded WebSocket session into a dedicated `runWsPump` thread (tracking `active_ws_count` atomically on `BrowserStatus`) so `httpz` worker threads are never pinned.
 - **Session State Cache (`GuidMap`)**:

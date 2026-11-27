@@ -32,6 +32,22 @@ fn extractGuidFromWsUrl(ws_url: []const u8, prefix: []const u8) ?[]const u8 {
     return null;
 }
 
+fn isSafeHeaderValue(val: []const u8) bool {
+    if (val.len == 0 or val.len > 512) return false;
+    for (val) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return false;
+    }
+    return true;
+}
+
+fn isSafePathValue(val: []const u8) bool {
+    if (val.len == 0 or val.len > 512) return false;
+    for (val) |c| {
+        if (c == '\r' or c == '\n' or c == 0 or c == ' ' or c == '\t') return false;
+    }
+    return true;
+}
+
 pub const GuidMap = struct {
     mutex: sync.Mutex = .{},
     map: std.StringHashMap(u16),
@@ -85,6 +101,15 @@ pub const GuidMap = struct {
         return self.map.get(guid);
     }
 
+    pub fn remove(self: *GuidMap, guid: []const u8, allocator: std.mem.Allocator) void {
+        if (guid.len == 0) return;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.map.fetchRemove(guid)) |kv| {
+            allocator.free(kv.key);
+        }
+    }
+
     pub fn prunePort(self: *GuidMap, port: u16, allocator: std.mem.Allocator) void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -117,6 +142,9 @@ pub const StatusServer = struct {
     guid_map: GuidMap,
     round_robin_counter: std.atomic.Value(usize),
     running: std.atomic.Value(bool),
+    http_server_ptr: ?*anyopaque = null,
+    http_stop_fn: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator, thrd: ?std.Thread) void = null,
+    listen_thread: ?std.Thread = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -138,17 +166,24 @@ pub const StatusServer = struct {
         };
     }
 
-    pub fn deinit(self: *StatusServer) void {
+    pub fn stop(self: *StatusServer) void {
         self.running.store(false, .release);
+        if (self.http_server_ptr) |ptr| {
+            const stop_fn = self.http_stop_fn.?;
+            const thrd = self.listen_thread;
+            self.http_server_ptr = null;
+            self.http_stop_fn = null;
+            self.listen_thread = null;
+            stop_fn(ptr, self.allocator, thrd);
+        }
+    }
+
+    pub fn deinit(self: *StatusServer) void {
+        self.stop();
         self.guid_map.deinit(self.allocator);
     }
 
     pub fn start(self: *StatusServer) !void {
-        const thread = try std.Thread.spawn(.{}, runListener, .{self});
-        thread.detach();
-    }
-
-    fn runListener(self: *StatusServer) void {
         const port = self.cfg.status_port;
 
         var addr: httpz.Config.Address = undefined;
@@ -159,27 +194,34 @@ pub const StatusServer = struct {
         } else {
             const ip = std.Io.net.IpAddress.parse(self.cfg.bind_address, port) catch |err| {
                 std.log.err("[GATEWAY] Failed to parse bind address {s}:{d}: {any}", .{ self.cfg.bind_address, port, err });
-                return;
+                return err;
             };
             addr = .{ .ip = ip };
         }
 
-        var server = httpz.Server(*StatusServer).init(main.io, self.allocator, .{
+        const Srv = httpz.Server(*StatusServer);
+        const StopHelper = struct {
+            fn destroy(ptr: *anyopaque, alloc: std.mem.Allocator, thrd_opt: ?std.Thread) void {
+                const s: *Srv = @ptrCast(@alignCast(ptr));
+                s.stop();
+                if (thrd_opt) |t| t.join();
+                s.deinit();
+                alloc.destroy(s);
+            }
+        };
+
+        const srv = try self.allocator.create(Srv);
+        errdefer self.allocator.destroy(srv);
+
+        srv.* = try Srv.init(main.io, self.allocator, .{
             .address = addr,
             .request = .{
                 .max_form_count = 10,
             },
-        }, self) catch |err| {
-            std.log.err("[GATEWAY] Failed to initialize httpz server on {s}:{d}: {any}", .{ self.cfg.bind_address, port, err });
-            return;
-        };
-        defer server.deinit();
+        }, self);
+        errdefer srv.deinit();
 
-        var router = server.router(.{}) catch |err| {
-            std.log.err("[GATEWAY] Failed to initialize router: {any}", .{err});
-            return;
-        };
-
+        var router = try srv.router(.{});
         router.get("/health", handleHealth, .{});
         router.get("/status", handleStatus, .{});
         router.get("/", handleStatus, .{});
@@ -194,6 +236,7 @@ pub const StatusServer = struct {
         router.get("/json/list", handleJsonList, .{});
         router.get("/json/new", handleJsonNew, .{});
         router.put("/json/new", handleJsonNew, .{});
+        router.post("/json/new", handleJsonNew, .{});
         router.get("/json/activate/:id", handleJsonActivate, .{});
         router.put("/json/activate/:id", handleJsonActivate, .{});
         router.get("/json/close/:id", handleJsonClose, .{});
@@ -203,11 +246,12 @@ pub const StatusServer = struct {
         router.get("/devtools/browser/:id", handleWebSocket, .{});
         router.get("/devtools/page/:id", handleWebSocket, .{});
 
-        std.log.info("[GATEWAY] Unified Gateway & Management active on http://{s}:{d} (via httpz)", .{ self.cfg.bind_address, port });
+        const thrd = try srv.listenInNewThread();
+        self.http_server_ptr = srv;
+        self.http_stop_fn = &StopHelper.destroy;
+        self.listen_thread = thrd;
 
-        server.listen() catch |err| {
-            std.log.err("[GATEWAY] Server listen error: {any}", .{err});
-        };
+        std.log.info("[GATEWAY] Unified Gateway & Management active on http://{s}:{d} (via httpz)", .{ self.cfg.bind_address, port });
     }
 
     pub fn notFound(_: *StatusServer, _: *httpz.Request, res: *httpz.Response) !void {
@@ -390,6 +434,38 @@ pub const StatusServer = struct {
         return null;
     }
 
+    fn extractDomainHint(req: *httpz.Request) ?[]const u8 {
+        if (req.query() catch null) |query| {
+            return query.get("domain") orelse query.get("session");
+        }
+        return null;
+    }
+
+    pub fn buildUpstreamNewTabPath(raw_url: []const u8, buf: []u8) []const u8 {
+        const q_idx = std.mem.indexOfScalar(u8, raw_url, '?') orelse return "/json/new";
+        const query = raw_url[q_idx + 1 ..];
+        if (query.len == 0) return "/json/new";
+
+        const is_gateway_query = std.mem.startsWith(u8, query, "domain=") or
+            std.mem.startsWith(u8, query, "session=") or
+            std.mem.startsWith(u8, query, "url=");
+
+        if (!is_gateway_query) {
+            return std.fmt.bufPrint(buf, "/json/new?{s}", .{query}) catch "/json/new";
+        }
+
+        var parts = std.mem.splitScalar(u8, query, '&');
+        while (parts.next()) |part| {
+            if (std.mem.startsWith(u8, part, "url=")) {
+                const target_url = part[4..];
+                if (target_url.len > 0 and isSafePathValue(target_url)) {
+                    return std.fmt.bufPrint(buf, "/json/new?{s}", .{target_url}) catch "/json/new";
+                }
+            }
+        }
+        return "/json/new";
+    }
+
     fn resolvePublicHost(self: *StatusServer, req: *httpz.Request, host_buf: *[128]u8) []const u8 {
         if (req.header("host")) |h| {
             return h;
@@ -409,9 +485,9 @@ pub const StatusServer = struct {
 
         var first_page_id: ?[]u8 = null;
         for (parsed.value) |t| {
-            if (std.mem.eql(u8, t.type, "page") and t.id.len > 0) {
+            if (t.id.len > 0) {
                 self.guid_map.put(t.id, target_port, self.allocator) catch {};
-                if (first_page_id == null) {
+                if (first_page_id == null and std.mem.eql(u8, t.type, "page")) {
                     first_page_id = self.allocator.dupe(u8, t.id) catch null;
                 }
             }
@@ -419,12 +495,55 @@ pub const StatusServer = struct {
         return first_page_id;
     }
 
+    fn resolveTargetPort(self: *StatusServer, id: []const u8, is_browser_guid: bool) ?u16 {
+        if (id.len == 0) return null;
+        if (self.guid_map.get(id)) |p| return p;
+
+        // Cache miss: lazily scan healthy enabled backends so targets created
+        // after failover or directly over browser CDP still route to their owner.
+        for (self.cfg.browsers) |b| {
+            if (!b.enabled) continue;
+            if (is_browser_guid) {
+                if (http.get(self.allocator, "127.0.0.1", b.target_port, "/json/version") catch null) |vr| {
+                    var vr_copy = vr;
+                    defer vr_copy.deinit();
+                    if (vr_copy.status_code == 200) {
+                        if (std.json.parseFromSlice(VersionPayload, self.allocator, vr_copy.body, .{
+                            .ignore_unknown_fields = true,
+                            .allocate = .alloc_always,
+                        }) catch null) |vp| {
+                            defer vp.deinit();
+                            if (extractGuidFromWsUrl(vp.value.webSocketDebuggerUrl, "/devtools/browser/")) |guid| {
+                                self.guid_map.put(guid, b.target_port, self.allocator) catch {};
+                                if (std.mem.eql(u8, guid, id)) {
+                                    return b.target_port;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (http.get(self.allocator, "127.0.0.1", b.target_port, "/json/list") catch null) |lr| {
+                    var lr_copy = lr;
+                    defer lr_copy.deinit();
+                    if (lr_copy.status_code == 200) {
+                        if (self.indexPageTargetsFromList(lr_copy.body, b.target_port)) |pid| {
+                            self.allocator.free(pid);
+                        }
+                        if (self.guid_map.get(id)) |found_port| {
+                            return found_port;
+                        }
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
     fn handleJsonVersion(self: *StatusServer, req: *httpz.Request, res: *httpz.Response) !void {
         std.log.info("[GATEWAY-HTTP] GET {s} (host: {?s})", .{ req.url.raw, req.header("host") });
-        var domain_hint: ?[]const u8 = null;
-        if (req.query() catch null) |query| {
-            domain_hint = query.get("domain") orelse query.get("session");
-        }
+        const domain_hint = extractDomainHint(req);
 
         const target_port = self.selectBrowser(domain_hint) orelse {
             res.status = 503;
@@ -449,7 +568,6 @@ pub const StatusServer = struct {
             return;
         }
 
-        // Index browser GUID via JSON parser
         if (std.json.parseFromSlice(VersionPayload, self.allocator, upstream_resp.body, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
@@ -463,20 +581,19 @@ pub const StatusServer = struct {
         var host_buf: [128]u8 = undefined;
         const public_host = self.resolvePublicHost(req, &host_buf);
 
-        const ua = req.header("user-agent") orelse "";
-        var is_browser_manager = std.mem.startsWith(u8, ua, "Playwright") or
-            std.mem.startsWith(u8, ua, "Puppeteer");
+        // Spec-compliant default: always return the browser-level multiplexer target
+        // (/devtools/browser/<guid>) unless ?target=page is explicitly requested.
+        var want_page_target = false;
         if (req.query() catch null) |query| {
             if (query.get("target")) |t| {
-                if (std.mem.eql(u8, t, "browser")) is_browser_manager = true;
-                if (std.mem.eql(u8, t, "page")) is_browser_manager = false;
+                if (std.mem.eql(u8, t, "page")) want_page_target = true;
             }
         }
 
         var owned_page_id: ?[]u8 = null;
         defer if (owned_page_id) |pid| self.allocator.free(pid);
 
-        if (!is_browser_manager) {
+        if (want_page_target) {
             if (http.get(self.allocator, "127.0.0.1", target_port, "/json/list") catch null) |lr| {
                 var lr_copy = lr;
                 defer lr_copy.deinit();
@@ -539,7 +656,8 @@ pub const StatusServer = struct {
 
     fn handleJsonList(self: *StatusServer, req: *httpz.Request, res: *httpz.Response) !void {
         std.log.info("[GATEWAY-HTTP] GET {s} (host: {?s})", .{ req.url.raw, req.header("host") });
-        const target_port = self.selectBrowser(null) orelse {
+        const domain_hint = extractDomainHint(req);
+        const target_port = self.selectBrowser(domain_hint) orelse {
             res.status = 503;
             res.content_type = .TEXT;
             res.body = "No browsers available";
@@ -555,10 +673,15 @@ pub const StatusServer = struct {
         };
         defer upstream_resp.deinit();
 
-        if (upstream_resp.status_code == 200) {
-            if (self.indexPageTargetsFromList(upstream_resp.body, target_port)) |pid| {
-                self.allocator.free(pid);
-            }
+        if (upstream_resp.status_code != 200) {
+            res.status = 502;
+            res.content_type = .TEXT;
+            res.body = "Target browser returned non-200";
+            return;
+        }
+
+        if (self.indexPageTargetsFromList(upstream_resp.body, target_port)) |pid| {
+            self.allocator.free(pid);
         }
 
         var host_buf: [128]u8 = undefined;
@@ -575,7 +698,8 @@ pub const StatusServer = struct {
 
     fn handleJsonNew(self: *StatusServer, req: *httpz.Request, res: *httpz.Response) !void {
         std.log.info("[GATEWAY-HTTP] {s} {s} (host: {?s})", .{ @tagName(req.method), req.url.raw, req.header("host") });
-        const target_port = self.selectBrowser(null) orelse {
+        const domain_hint = extractDomainHint(req);
+        const target_port = self.selectBrowser(domain_hint) orelse {
             res.status = 503;
             res.content_type = .TEXT;
             res.body = "No browsers available";
@@ -583,10 +707,7 @@ pub const StatusServer = struct {
         };
 
         var path_buf: [1024]u8 = undefined;
-        var full_path: []const u8 = "/json/new";
-        if (req.url.raw.len >= 9) {
-            full_path = try std.fmt.bufPrint(&path_buf, "{s}", .{req.url.raw});
-        }
+        const full_path = buildUpstreamNewTabPath(req.url.raw, &path_buf);
 
         var upstream_resp = http.request(self.allocator, "127.0.0.1", target_port, .PUT, full_path) catch |err| {
             std.log.warn("[GATEWAY] Error creating new tab on backend 127.0.0.1:{d}: {any}", .{ target_port, err });
@@ -620,7 +741,7 @@ pub const StatusServer = struct {
         defer self.allocator.free(modified);
 
         res.status = @intCast(upstream_resp.status_code);
-        res.content_type = .JSON;
+        res.content_type = if (upstream_resp.status_code == 200) .JSON else .TEXT;
         res.headers.add("Access-Control-Allow-Origin", "*");
         res.body = try res.arena.dupe(u8, modified);
     }
@@ -631,12 +752,12 @@ pub const StatusServer = struct {
             res.body = "Missing target id";
             return;
         };
-        const target_port = self.guid_map.get(id) orelse (if (self.cfg.browsers.len > 0) self.cfg.browsers[0].target_port else 0);
-        if (target_port == 0) {
+        const target_port = self.resolveTargetPort(id, false) orelse {
             res.status = 404;
+            res.content_type = .TEXT;
             res.body = "Target browser session not found";
             return;
-        }
+        };
 
         var path_buf: [256]u8 = undefined;
         const upstream_path = try std.fmt.bufPrint(&path_buf, "/json/activate/{s}", .{id});
@@ -660,12 +781,12 @@ pub const StatusServer = struct {
             res.body = "Missing target id";
             return;
         };
-        const target_port = self.guid_map.get(id) orelse (if (self.cfg.browsers.len > 0) self.cfg.browsers[0].target_port else 0);
-        if (target_port == 0) {
+        const target_port = self.resolveTargetPort(id, false) orelse {
             res.status = 404;
+            res.content_type = .TEXT;
             res.body = "Target browser session not found";
             return;
-        }
+        };
 
         var path_buf: [256]u8 = undefined;
         const upstream_path = try std.fmt.bufPrint(&path_buf, "/json/close/{s}", .{id});
@@ -677,14 +798,19 @@ pub const StatusServer = struct {
         };
         defer upstream_resp.deinit();
 
+        if (upstream_resp.status_code == 200) {
+            self.guid_map.remove(id, self.allocator);
+        }
+
         res.status = @intCast(upstream_resp.status_code);
         res.content_type = .TEXT;
         res.headers.add("Access-Control-Allow-Origin", "*");
         res.body = try res.arena.dupe(u8, upstream_resp.body);
     }
 
-    fn handleJsonProtocol(self: *StatusServer, _: *httpz.Request, res: *httpz.Response) !void {
-        const target_port = self.selectBrowser(null) orelse {
+    fn handleJsonProtocol(self: *StatusServer, req: *httpz.Request, res: *httpz.Response) !void {
+        const domain_hint = extractDomainHint(req);
+        const target_port = self.selectBrowser(domain_hint) orelse {
             res.status = 503;
             res.body = "No browsers available";
             return;
@@ -698,55 +824,64 @@ pub const StatusServer = struct {
         };
         defer upstream_resp.deinit();
 
+        if (upstream_resp.status_code != 200) {
+            res.status = 502;
+            res.content_type = .TEXT;
+            res.body = "Target browser returned non-200";
+            return;
+        }
+
         res.status = 200;
         res.content_type = .JSON;
         res.headers.add("Access-Control-Allow-Origin", "*");
         res.body = try res.arena.dupe(u8, upstream_resp.body);
     }
 
-    fn rewriteWebSocketUrls(allocator: std.mem.Allocator, body: []const u8, target_port: u16, public_host: []const u8) ![]const u8 {
+    pub fn rewriteWebSocketUrls(allocator: std.mem.Allocator, body: []const u8, target_port: u16, public_host: []const u8) ![]const u8 {
         var modified = std.ArrayList(u8).empty;
         defer modified.deinit(allocator);
 
-        var pattern1_buf: [64]u8 = undefined;
-        const pat1 = try std.fmt.bufPrint(&pattern1_buf, "ws://127.0.0.1:{d}/", .{target_port});
+        var p_buf1: [64]u8 = undefined;
+        const pat_ws1 = try std.fmt.bufPrint(&p_buf1, "ws://127.0.0.1:{d}/", .{target_port});
+        var p_buf2: [64]u8 = undefined;
+        const pat_ws2 = try std.fmt.bufPrint(&p_buf2, "ws://localhost:{d}/", .{target_port});
+        var p_buf3: [64]u8 = undefined;
+        const pat_eq1 = try std.fmt.bufPrint(&p_buf3, "ws=127.0.0.1:{d}/", .{target_port});
+        var p_buf4: [64]u8 = undefined;
+        const pat_eq2 = try std.fmt.bufPrint(&p_buf4, "ws=localhost:{d}/", .{target_port});
 
-        var pattern2_buf: [64]u8 = undefined;
-        const pat2 = try std.fmt.bufPrint(&pattern2_buf, "ws://localhost:{d}/", .{target_port});
+        var repl_ws_buf: [144]u8 = undefined;
+        const repl_ws = try std.fmt.bufPrint(&repl_ws_buf, "ws://{s}/", .{public_host});
+        var repl_eq_buf: [144]u8 = undefined;
+        const repl_eq = try std.fmt.bufPrint(&repl_eq_buf, "ws={s}/", .{public_host});
 
-        var repl_buf: [128]u8 = undefined;
-        const repl = try std.fmt.bufPrint(&repl_buf, "ws://{s}/", .{public_host});
+        const patterns = [_]struct { pat: []const u8, repl: []const u8 }{
+            .{ .pat = pat_ws1, .repl = repl_ws },
+            .{ .pat = pat_ws2, .repl = repl_ws },
+            .{ .pat = pat_eq1, .repl = repl_eq },
+            .{ .pat = pat_eq2, .repl = repl_eq },
+        };
 
         var pos: usize = 0;
         while (pos < body.len) {
-            const m1 = std.mem.indexOfPos(u8, body, pos, pat1);
-            const m2 = std.mem.indexOfPos(u8, body, pos, pat2);
-
             var next_match: ?usize = null;
-            var pat_len: usize = 0;
+            var best_pat_len: usize = 0;
+            var best_repl: []const u8 = "";
 
-            if (m1) |idx1| {
-                if (m2) |idx2| {
-                    if (idx1 <= idx2) {
-                        next_match = idx1;
-                        pat_len = pat1.len;
-                    } else {
-                        next_match = idx2;
-                        pat_len = pat2.len;
+            for (patterns) |entry| {
+                if (std.mem.indexOfPos(u8, body, pos, entry.pat)) |idx| {
+                    if (next_match == null or idx < next_match.?) {
+                        next_match = idx;
+                        best_pat_len = entry.pat.len;
+                        best_repl = entry.repl;
                     }
-                } else {
-                    next_match = idx1;
-                    pat_len = pat1.len;
                 }
-            } else if (m2) |idx2| {
-                next_match = idx2;
-                pat_len = pat2.len;
             }
 
             if (next_match) |match_idx| {
                 try modified.appendSlice(allocator, body[pos..match_idx]);
-                try modified.appendSlice(allocator, repl);
-                pos = match_idx + pat_len;
+                try modified.appendSlice(allocator, best_repl);
+                pos = match_idx + best_pat_len;
             } else {
                 try modified.appendSlice(allocator, body[pos..]);
                 break;
@@ -761,29 +896,52 @@ pub const StatusServer = struct {
     pub const closeSocket = net_util.closeSocket;
 
     const WsPumpContext = struct {
+        allocator: std.mem.Allocator,
         reaper_service: *reaper.ReaperService,
+        guid_map: *GuidMap,
         target_port: u16,
         client_fd: std.posix.fd_t,
         target_fd: std.posix.fd_t,
+        ephemeral_close_on_exit: bool = false,
         id_buf: [128]u8 = @splat(0),
         id_len: usize = 0,
         path_buf: [256]u8 = @splat(0),
         path_len: usize = 0,
     };
 
-    fn runWsPump(ctx: WsPumpContext) void {
-        defer closeSocket(ctx.client_fd);
-        defer closeSocket(ctx.target_fd);
+    fn closeUpstreamPage(allocator: std.mem.Allocator, guid_map: *GuidMap, port: u16, page_id: []const u8) void {
+        if (page_id.len == 0) return;
+        var close_path_buf: [256]u8 = undefined;
+        if (std.fmt.bufPrint(&close_path_buf, "/json/close/{s}", .{page_id}) catch null) |close_path| {
+            if (http.get(allocator, "127.0.0.1", port, close_path) catch null) |cr| {
+                var cr_mut = cr;
+                cr_mut.deinit();
+            } else {
+                std.log.warn("[GATEWAY-WS] Failed closing ephemeral page target '{s}' on port {d}", .{ page_id, port });
+            }
+        }
+        guid_map.remove(page_id, allocator);
+    }
 
+    fn runWsPump(ctx: WsPumpContext) void {
         ctx.reaper_service.beginWebSocket(ctx.target_port);
         defer ctx.reaper_service.endWebSocket(ctx.target_port);
-
-        const upstream_thread = std.Thread.spawn(.{}, bridge.pipeDirect, .{ ctx.client_fd, ctx.target_fd }) catch |err| {
-            std.log.warn("[GATEWAY-WS] Failed to spawn upstream pipe worker: {any}", .{err});
-            return;
+        defer if (ctx.ephemeral_close_on_exit and ctx.id_len > 0) {
+            closeUpstreamPage(ctx.allocator, ctx.guid_map, ctx.target_port, ctx.id_buf[0..ctx.id_len]);
         };
-        bridge.pipeDirect(ctx.target_fd, ctx.client_fd);
-        upstream_thread.join();
+
+        {
+            defer closeSocket(ctx.client_fd);
+            defer closeSocket(ctx.target_fd);
+
+            const upstream_thread = std.Thread.spawn(.{}, bridge.pipeDirect, .{ ctx.client_fd, ctx.target_fd }) catch |err| {
+                std.log.warn("[GATEWAY-WS] Failed to spawn upstream pipe worker: {any}", .{err});
+                return;
+            };
+            bridge.pipeDirect(ctx.target_fd, ctx.client_fd);
+            upstream_thread.join();
+        }
+
         std.log.info("[GATEWAY-WS] WS connection ended cleanly for id='{s}', url='{s}'", .{
             ctx.id_buf[0..ctx.id_len],
             ctx.path_buf[0..ctx.path_len],
@@ -797,24 +955,123 @@ pub const StatusServer = struct {
             return;
         };
 
-        const target_port = self.guid_map.get(id) orelse (if (self.cfg.browsers.len > 0) self.cfg.browsers[0].target_port else 0);
-        if (target_port == 0) {
-            res.status = 404;
-            res.body = "Target browser session not found";
-            return;
-        }
-        std.log.info("[GATEWAY-WS] Connecting WS for id='{s}', url='{s}', routing to upstream port {d}", .{ id, req.url.path, target_port });
+        const is_ephemeral_req = std.mem.eql(u8, req.url.path, "/devtools/page/new");
+        var owned_ephemeral_id: ?[]u8 = null;
+        defer if (owned_ephemeral_id) |eid| self.allocator.free(eid);
 
-        self.recordUsage(target_port);
+        var ephemeral_close_on_exit = false;
+        var target_port: u16 = 0;
+        var target_id: []const u8 = id;
+        var upstream_path_buf: [256]u8 = undefined;
+        var upstream_path: []const u8 = req.url.path;
+
+        if (is_ephemeral_req) {
+            var domain_hint: ?[]const u8 = null;
+            var keep_open = false;
+            var initial_url: ?[]const u8 = null;
+
+            if (req.query() catch null) |query| {
+                domain_hint = query.get("domain") orelse query.get("session");
+                if (query.get("keep")) |k| {
+                    if (std.mem.eql(u8, k, "1") or std.mem.eql(u8, k, "true")) keep_open = true;
+                }
+                if (query.get("ephemeral")) |eph| {
+                    if (std.mem.eql(u8, eph, "0") or std.mem.eql(u8, eph, "false")) keep_open = true;
+                }
+                if (query.get("url")) |u| {
+                    if (isSafePathValue(u)) {
+                        initial_url = u;
+                    }
+                }
+            }
+
+            target_port = self.selectBrowser(domain_hint) orelse {
+                res.status = 503;
+                res.content_type = .TEXT;
+                res.body = "No browsers available";
+                return;
+            };
+
+            var new_path_buf: [600]u8 = undefined;
+            const new_tab_path = if (initial_url) |u|
+                std.fmt.bufPrint(&new_path_buf, "/json/new?{s}", .{u}) catch "/json/new?about:blank"
+            else
+                "/json/new?about:blank";
+
+            var nr = http.request(self.allocator, "127.0.0.1", target_port, .PUT, new_tab_path) catch |err| {
+                std.log.warn("[GATEWAY-WS] Failed creating ephemeral tab on 127.0.0.1:{d}: {any}", .{ target_port, err });
+                res.status = 502;
+                res.content_type = .TEXT;
+                res.body = "Failed to open new page target";
+                return;
+            };
+            defer nr.deinit();
+
+            if (nr.status_code != 200) {
+                res.status = 502;
+                res.content_type = .TEXT;
+                res.body = "Upstream browser failed to create page target";
+                return;
+            }
+
+            const np = std.json.parseFromSlice(NewTargetPayload, self.allocator, nr.body, .{
+                .ignore_unknown_fields = true,
+                .allocate = .alloc_always,
+            }) catch {
+                res.status = 502;
+                res.content_type = .TEXT;
+                res.body = "Invalid response from /json/new";
+                return;
+            };
+            defer np.deinit();
+
+            const page_id = if (np.value.id.len > 0)
+                np.value.id
+            else
+                extractGuidFromWsUrl(np.value.webSocketDebuggerUrl, "/devtools/page/") orelse "";
+
+            if (page_id.len == 0) {
+                res.status = 502;
+                res.content_type = .TEXT;
+                res.body = "Missing target id from /json/new";
+                return;
+            }
+
+            try self.guid_map.put(page_id, target_port, self.allocator);
+            owned_ephemeral_id = try self.allocator.dupe(u8, page_id);
+            target_id = owned_ephemeral_id.?;
+            ephemeral_close_on_exit = !keep_open;
+            upstream_path = try std.fmt.bufPrint(&upstream_path_buf, "/devtools/page/{s}", .{target_id});
+            std.log.info("[GATEWAY-WS] Allocated ephemeral page '{s}' on port {d} (auto_close={})", .{
+                target_id,
+                target_port,
+                ephemeral_close_on_exit,
+            });
+        } else {
+            const is_browser_path = std.mem.startsWith(u8, req.url.path, "/devtools/browser/");
+            target_port = self.resolveTargetPort(id, is_browser_path) orelse {
+                res.status = 404;
+                res.content_type = .TEXT;
+                res.body = "Target browser session not found";
+                return;
+            };
+            std.log.info("[GATEWAY-WS] Connecting WS for id='{s}', url='{s}', routing to upstream port {d}", .{ id, req.url.path, target_port });
+            self.recordUsage(target_port);
+        }
+
+        var handed_off = false;
+        defer if (!handed_off and ephemeral_close_on_exit) {
+            closeUpstreamPage(self.allocator, &self.guid_map, target_port, target_id);
+        };
 
         // Connect to upstream target browser before disowning HTTP response socket
         const target_fd = net_util.connectTcp(.{ 127, 0, 0, 1 }, target_port) catch |err| {
             std.log.warn("[GATEWAY-WS] Failed to connect upstream 127.0.0.1:{d}: {any}", .{ target_port, err });
             res.status = 502;
+            res.content_type = .TEXT;
             res.body = "Target browser not responding";
             return;
         };
-        var handed_off = false;
         defer if (!handed_off) closeSocket(target_fd);
 
         try res.conn.blockingMode();
@@ -824,68 +1081,86 @@ pub const StatusServer = struct {
 
         setBlocking(client_fd);
         net_util.setSocketTimeouts(client_fd, 0);
+        net_util.setSocketTimeouts(target_fd, 5000);
 
-        const ua = req.header("user-agent") orelse "";
-        var is_browser_manager = std.mem.startsWith(u8, ua, "Playwright") or
-            std.mem.startsWith(u8, ua, "Puppeteer");
-        if (req.query() catch null) |query| {
-            if (query.get("target")) |t| {
-                if (std.mem.eql(u8, t, "browser")) is_browser_manager = true;
-                if (std.mem.eql(u8, t, "page")) is_browser_manager = false;
-            }
-        }
-
-        var upstream_path_buf: [256]u8 = undefined;
-        var upstream_path: []const u8 = req.url.path;
-
-        if (!is_browser_manager and std.mem.startsWith(u8, req.url.path, "/devtools/browser/")) {
-            if (http.get(self.allocator, "127.0.0.1", target_port, "/json/list") catch null) |lr| {
-                var lr_copy = lr;
-                defer lr_copy.deinit();
-                if (lr_copy.status_code == 200) {
-                    if (self.indexPageTargetsFromList(lr_copy.body, target_port)) |pid| {
-                        defer self.allocator.free(pid);
-                        upstream_path = try std.fmt.bufPrint(&upstream_path_buf, "/devtools/page/{s}", .{pid});
-                        std.log.info("[GATEWAY-WS] Transparently auto-routing browser WebSocket to active page target '{s}'", .{pid});
-                    }
-                }
-            }
-        }
-
-        var req_buf: [1024]u8 = undefined;
+        var req_buf: [2048]u8 = undefined;
+        var req_len: usize = 0;
         const key = req.header("sec-websocket-key") orelse "dGhlIHNhbXBsZSBub25jZQ==";
         const ver = req.header("sec-websocket-version") orelse "13";
-        const upstream_req = try std.fmt.bufPrint(
+        const head_slice = try std.fmt.bufPrint(
             &req_buf,
-            "GET {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: {s}\r\n\r\n",
+            "GET {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: {s}\r\n",
             .{ upstream_path, target_port, key, ver },
         );
+        req_len = head_slice.len;
 
-        if (!net_util.sendSocket(target_fd, upstream_req)) {
+        if (req.header("sec-websocket-protocol")) |proto| {
+            if (isSafeHeaderValue(proto)) {
+                const extra = std.fmt.bufPrint(req_buf[req_len..], "Sec-WebSocket-Protocol: {s}\r\n", .{proto}) catch "";
+                req_len += extra.len;
+            }
+        }
+        if (req.header("sec-websocket-extensions")) |ext| {
+            if (isSafeHeaderValue(ext)) {
+                const extra = std.fmt.bufPrint(req_buf[req_len..], "Sec-WebSocket-Extensions: {s}\r\n", .{ext}) catch "";
+                req_len += extra.len;
+            }
+        }
+        if (req_len + 2 > req_buf.len) return;
+        @memcpy(req_buf[req_len .. req_len + 2], "\r\n");
+        req_len += 2;
+
+        if (!net_util.sendSocket(target_fd, req_buf[0..req_len])) {
             std.log.warn("[GATEWAY-WS] Failed sending upgrade request to upstream", .{});
             return;
         }
 
-        var resp_buf: [4096]u8 = undefined;
-        const resp_n = net_util.recvSocket(target_fd, &resp_buf);
-        if (resp_n <= 0) {
+        var resp_buf: [8192]u8 = undefined;
+        var total_n: usize = 0;
+        var header_done = false;
+        while (total_n < resp_buf.len) {
+            const n = net_util.recvSocket(target_fd, resp_buf[total_n..]);
+            if (n <= 0) break;
+            total_n += @intCast(n);
+            if (std.mem.indexOf(u8, resp_buf[0..total_n], "\r\n\r\n") != null) {
+                header_done = true;
+                break;
+            }
+        }
+
+        if (total_n == 0) {
             std.log.warn("[GATEWAY-WS] Upstream browser closed connection during handshake", .{});
             return;
         }
 
-        if (!net_util.sendSocket(client_fd, resp_buf[0..@intCast(resp_n)])) {
-            std.log.warn("[GATEWAY-WS] Failed forwarding 101 handshake response to client", .{});
+        if (!net_util.sendSocket(client_fd, resp_buf[0..total_n])) {
+            std.log.warn("[GATEWAY-WS] Failed forwarding handshake response to client", .{});
             return;
         }
 
+        const is_switching_protocols = header_done and
+            total_n >= 12 and
+            std.mem.startsWith(u8, resp_buf[0..total_n], "HTTP/1.") and
+            std.mem.startsWith(u8, resp_buf[9..12], "101");
+
+        if (!is_switching_protocols) {
+            std.log.warn("[GATEWAY-WS] Upstream rejected WS upgrade (url='{s}')", .{upstream_path});
+            return;
+        }
+
+        net_util.setSocketTimeouts(target_fd, 0);
+
         var pump_ctx = WsPumpContext{
+            .allocator = self.allocator,
             .reaper_service = self.reaper_service,
+            .guid_map = &self.guid_map,
             .target_port = target_port,
             .client_fd = client_fd,
             .target_fd = target_fd,
+            .ephemeral_close_on_exit = ephemeral_close_on_exit,
         };
-        const id_copy_len = @min(id.len, pump_ctx.id_buf.len);
-        @memcpy(pump_ctx.id_buf[0..id_copy_len], id[0..id_copy_len]);
+        const id_copy_len = @min(target_id.len, pump_ctx.id_buf.len);
+        @memcpy(pump_ctx.id_buf[0..id_copy_len], target_id[0..id_copy_len]);
         pump_ctx.id_len = id_copy_len;
         const path_copy_len = @min(req.url.path.len, pump_ctx.path_buf.len);
         @memcpy(pump_ctx.path_buf[0..path_copy_len], req.url.path[0..path_copy_len]);

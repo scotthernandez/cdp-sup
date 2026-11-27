@@ -18,7 +18,7 @@ jobs:
         with:
           version: 0.17.0
 
-      - name: Build and run native Zig unit tests
+      - name: Build and run native Zig unit & Tier 1 conformance tests
         run: |
           zig build build-test
           ./zig-out/bin/test
@@ -33,3 +33,79 @@ jobs:
           zig build -Doptimize=ReleaseSafe
           ./zig-out/bin/cdp-sup --test
           ./zig-out/bin/cdp-sup --test ./examples/modular_config
+
+  cdp-compliance-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build native binary
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Install E2E CDP clients & locate headless Chromium
+        id: chrome
+        run: |
+          npm install --no-save playwright-core puppeteer-core ws
+          if [ -x /opt/google/chrome/chrome ]; then
+            CHROME_BIN="/opt/google/chrome/chrome"
+          else
+            CHROME_BIN="$(command -v google-chrome-stable || command -v google-chrome || true)"
+          fi
+          if [ -z "$CHROME_BIN" ]; then
+            npx playwright-core install chromium --with-deps || npx playwright-core install chromium
+            CHROME_BIN="$(node -e "console.log(require('playwright-core').chromium.executablePath())")"
+          fi
+          echo "Using browser binary: $CHROME_BIN"
+          echo "bin=$CHROME_BIN" >> "$GITHUB_OUTPUT"
+
+      - name: Run Tier 2 multi-framework CDP compliance E2E suite
+        env:
+          CI_CHROME_BIN: ${{ steps.chrome.outputs.bin }}
+        run: |
+          cat > /tmp/ci_cdp_sup_config.js <<'EOF'
+          function configure_browsers(configured, ctx) {
+            return [{
+              name: "ci-chrome",
+              target_port: 9222,
+              listen_port: 9222,
+              executable: env("CI_CHROME_BIN"),
+              user_data_dir: "/tmp/ci-cdp-profile",
+              flags: [
+                "--headless=new",
+                "--no-sandbox",
+                "--disable-gpu",
+                "--disable-dev-shm-usage"
+              ],
+              enabled: true
+            }];
+          }
+          EOF
+
+          rm -rf /tmp/ci-cdp-profile ./data
+          ./zig-out/bin/cdp-sup --config /tmp/ci_cdp_sup_config.js --bind 127.0.0.1 --idle-timeout 300 > /tmp/ci-cdp-sup.log 2>&1 &
+          SUP_PID=$!
+          trap 'kill $SUP_PID 2>/dev/null || true; wait $SUP_PID 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:9220/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          if ! node tests/cdp_compliance_e2e.mjs http://127.0.0.1:9220; then
+            echo "=== cdp-sup.log ==="
+            cat /tmp/ci-cdp-sup.log || true
+            exit 1
+          fi

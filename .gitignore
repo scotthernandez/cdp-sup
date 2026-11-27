@@ -7,3 +7,5 @@ zig-pkg/
 .vscode/
 .idea/
 data/
+node_modules/
+package-lock.json

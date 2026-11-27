@@ -157,7 +157,7 @@ In addition to JavaScript validation, `cdp-sup` includes comprehensive native un
 
 ### Running Zig Tests
 ```bash
-# Build and run all 46 native unit tests directly:
+# Build and run all 54 native unit & Tier 1 CDP conformance tests directly:
 zig build build-test && ./zig-out/bin/test
 
 # Or run via the Zig test runner:
@@ -175,9 +175,20 @@ zig build test --summary all
   - Failover bypass verification.
   - Native host primitives (`env`, `sleep`, `exec`, `fetch`, file I/O).
   - Cross-thread QuickJS stack-top updates (`evalRoute` from worker threads).
-- **`src/test_gateway.zig`**:
-  - Domain hint extraction from URL query parameters (`?domain=`, `?session=`).
-  - GUID session mapping and WebSocket debugger address rewrites.
+- **`src/test_gateway.zig` & `src/test_cdp_compliance.zig` (Tier 1 Hermetic CDP Conformance)**:
+  - Domain hint extraction (`?domain=`, `?session=`), `rewriteWebSocketUrls` (`ws://` & `devtoolsFrontendUrl` `ws=`), and `buildUpstreamNewTabPath` gateway-param stripping.
+  - Mock multi-browser `devtools_http_handler` harness verifying `/json/version` User-Agent independence & non-mutation, `?target=page` opt-in, `GET -> PUT /json/new` translation, `resolveTargetPort` cross-browser cache-miss lookup, non-hijacked `/devtools/browser/<guid>` WebSockets, and concurrent ephemeral `/devtools/page/new` isolation/auto-cleanup.
+
+## 🌐 Tier 2 Multi-Framework Live Chromium Compliance Suite (`tests/cdp_compliance_e2e.mjs`)
+
+Run against a live `cdp-sup` gateway + Chromium/Chrome instance (also executed automatically on every push/PR in `.github/workflows/ci.yml`):
+
+```bash
+npm install --no-save playwright-core puppeteer-core ws
+node tests/cdp_compliance_e2e.mjs http://127.0.0.1:9220
+```
+
+Validates Playwright (`connectOverCDP`), Puppeteer (`browserURL` with Node `undici` `User-Agent: node`), raw flattened CDP browser multiplexing (`Target.attachToTarget`), HTTP endpoint parity, concurrent ephemeral `/devtools/page/new` sessions, and `/cull` + lazy wake cycles.
 - **`src/test_watchdog.zig`**:
   - Crash-loop consecutive failure counters and cooldown timers.
   - Blank anchor-tab guards (`canReapBlankTab`), idle-browser cull guards (`shouldCullIdleBrowser`), and atomic `active_ws_count` tracking.
