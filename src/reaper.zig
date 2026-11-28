@@ -19,6 +19,8 @@ pub const BrowserStatus = struct {
     listen_port: u16,
     target_port: u16,
     is_healthy: bool = false,
+    /// Reachable on target_port but lacks a cdp-sup.pid anchor; gateway must not route to it.
+    is_unmanaged: bool = false,
     tab_count: usize = 0,
     non_blank_tab_count: usize = 0,
     active_ws_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
@@ -200,6 +202,7 @@ pub const ReaperService = struct {
         defer self.mutex.unlock();
         if (idx >= self.statuses.len) return;
         self.statuses[idx].is_healthy = false;
+        self.statuses[idx].is_unmanaged = false;
         self.statuses[idx].tab_count = 0;
         self.statuses[idx].non_blank_tab_count = 0;
         self.statuses[idx].challenge_detected = false;
@@ -537,6 +540,9 @@ pub const ReaperService = struct {
         // Verify ownership before mutating or closing anything on the browser
         if (!launcher.isProcessAdoptable(self.allocator, b)) {
             self.markStopped(idx);
+            self.mutex.lock();
+            status.is_unmanaged = true;
+            self.mutex.unlock();
             return;
         }
 
@@ -544,6 +550,7 @@ pub const ReaperService = struct {
         var need_version = false;
         self.mutex.lock();
         status.is_healthy = true;
+        status.is_unmanaged = false;
         if (status.last_active_time == 0) {
             status.last_active_time = now;
         }

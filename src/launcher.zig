@@ -11,9 +11,11 @@ const sync = @import("sync.zig");
 const PortLockSlot = struct {
     port: u16 = 0,
     mutex: sync.Mutex = .{},
-    unmanaged_warned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    last_unmanaged_warn: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
     spawn_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 };
+
+const UNMANAGED_WARN_INTERVAL_SECONDS: i64 = 600;
 
 var port_lock_table_mutex: sync.Mutex = .{};
 var port_lock_slots: [64]PortLockSlot = @splat(.{});
@@ -268,7 +270,6 @@ pub fn deletePidFile(data_dir: []const u8) void {
 pub fn isProcessAdoptable(allocator: std.mem.Allocator, b_conf: config.BrowserConfig) bool {
     const slot = getPortSlot(b_conf.target_port);
     if (!isBrowserHealthy(allocator, b_conf.target_host, b_conf.target_port)) {
-        slot.unmanaged_warned.store(false, .release);
         return false;
     }
 
@@ -277,14 +278,19 @@ pub fn isProcessAdoptable(allocator: std.mem.Allocator, b_conf: config.BrowserCo
 
     // Ownership anchor: must have a cdp-sup.pid file pointing to a currently living process
     const pid = readPidFile(allocator, resolved_dir) orelse {
-        if (!slot.unmanaged_warned.swap(true, .acq_rel)) {
+        // Rate-limited (not reset on transient health flaps) to avoid log spam
+        const now = time.getTimestamp();
+        const last = slot.last_unmanaged_warn.load(.acquire);
+        if ((last == 0 or now - last >= UNMANAGED_WARN_INTERVAL_SECONDS) and
+            slot.last_unmanaged_warn.cmpxchgStrong(last, now, .acq_rel, .acquire) == null)
+        {
             std.log.info("[LAUNCHER] Browser on port {d} is running without cdp-sup.pid anchor; will NOT be adopted (unmanaged)", .{b_conf.target_port});
         }
         return false;
     };
 
     if (isPidAlive(pid)) {
-        slot.unmanaged_warned.store(false, .release);
+        slot.last_unmanaged_warn.store(0, .release);
         return true;
     }
 
@@ -474,7 +480,7 @@ pub fn launchBrowser(
 
     const slot = getPortSlot(b_conf.target_port);
     _ = slot.spawn_count.fetchAdd(1, .acq_rel);
-    slot.unmanaged_warned.store(false, .release);
+    slot.last_unmanaged_warn.store(0, .release);
 
     std.log.info("[LAUNCHER] {s} spawned successfully", .{b_conf.name});
 }

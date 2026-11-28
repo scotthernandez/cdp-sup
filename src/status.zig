@@ -309,6 +309,26 @@ pub const StatusServer = struct {
         }
     }
 
+    /// A browser is routable only if it is reachable AND not flagged unmanaged by the reaper
+    /// (i.e. lacks a cdp-sup.pid anchor). Routing to unmanaged browsers leaks tabs because
+    /// the reaper refuses to touch them.
+    fn isRoutable(self: *StatusServer, port: u16) bool {
+        var unmanaged = false;
+        self.reaper_service.mutex.lock();
+        for (self.reaper_service.statuses) |*st| {
+            if (st.target_port == port) {
+                unmanaged = st.is_unmanaged;
+                break;
+            }
+        }
+        self.reaper_service.mutex.unlock();
+        if (unmanaged) {
+            std.log.warn("[GATEWAY] Refusing to route to unmanaged browser on port {d} (no cdp-sup.pid anchor)", .{port});
+            return false;
+        }
+        return launcher.isBrowserHealthy(self.allocator, "127.0.0.1", port);
+    }
+
     fn selectBrowser(self: *StatusServer, domain_hint: ?[]const u8) ?u16 {
         var metrics = std.ArrayList(script.BrowserMetric).empty;
         defer metrics.deinit(self.allocator);
@@ -326,7 +346,7 @@ pub const StatusServer = struct {
 
         if (decision.target_port) |port| {
             const in_cooldown = if (self.watchdog_service) |wd| wd.isBrowserInCooldown(port) else false;
-            if (!in_cooldown and launcher.isBrowserHealthy(self.allocator, "127.0.0.1", port)) {
+            if (!in_cooldown and self.isRoutable(port)) {
                 self.recordUsage(port);
                 return port;
             }
@@ -338,7 +358,7 @@ pub const StatusServer = struct {
                     failed_name = b.name;
                     if (!in_cooldown) {
                         launcher.ensureRunning(self.allocator, b, self.script_engine, false) catch {};
-                        if (launcher.isBrowserHealthy(self.allocator, "127.0.0.1", port)) {
+                        if (self.isRoutable(port)) {
                             self.reaper_service.mutex.lock();
                             self.reaper_service.statuses[i].is_healthy = true;
                             self.reaper_service.mutex.unlock();
@@ -366,7 +386,7 @@ pub const StatusServer = struct {
 
             if (failover_decision.target_port) |f_port| {
                 const f_in_cooldown = if (self.watchdog_service) |wd| wd.isBrowserInCooldown(f_port) else false;
-                if (!f_in_cooldown and launcher.isBrowserHealthy(self.allocator, "127.0.0.1", f_port)) {
+                if (!f_in_cooldown and self.isRoutable(f_port)) {
                     self.recordUsage(f_port);
                     return f_port;
                 }
@@ -394,7 +414,7 @@ pub const StatusServer = struct {
         self.reaper_service.mutex.unlock();
 
         if (best_port) |p| {
-            if (launcher.isBrowserHealthy(self.allocator, "127.0.0.1", p)) {
+            if (self.isRoutable(p)) {
                 self.recordUsage(p);
                 return p;
             }
@@ -410,7 +430,7 @@ pub const StatusServer = struct {
                 if (in_cooldown) continue;
 
                 launcher.ensureRunning(self.allocator, b, self.script_engine, false) catch {};
-                if (launcher.isBrowserHealthy(self.allocator, b.target_host, b.target_port)) {
+                if (self.isRoutable(b.target_port)) {
                     self.reaper_service.mutex.lock();
                     self.reaper_service.statuses[i].is_healthy = true;
                     self.reaper_service.mutex.unlock();
