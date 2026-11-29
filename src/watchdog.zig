@@ -175,7 +175,7 @@ pub const WatchdogService = struct {
                         self.states[i].cooldown_until = 0;
                         std.log.info("[WATCHDOG] Browser {s} (port {d}) is healthy again.", .{ b.name, b.target_port });
                     }
-                    if (adoptable) {
+                    if (adoptable and !launcher.isStopping(b.target_port)) {
                         self.states[i].desired_running = true;
                     }
                     self.mutex.unlock();

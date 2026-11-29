@@ -13,6 +13,7 @@ const PortLockSlot = struct {
     mutex: sync.Mutex = .{},
     last_unmanaged_warn: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
     spawn_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
 const UNMANAGED_WARN_INTERVAL_SECONDS: i64 = 600;
@@ -527,7 +528,16 @@ fn deletePidFileIfMatches(allocator: std.mem.Allocator, data_dir: []const u8, pi
     if (current == expected) deletePidFile(data_dir);
 }
 
+/// True while stopBrowser is tearing down the browser on `port`. The watchdog must not treat
+/// a still-responding-but-closing browser as "desired running" during this window.
+pub fn isStopping(port: u16) bool {
+    return getPortSlot(port).stopping.load(.acquire);
+}
+
 pub fn stopBrowser(allocator: std.mem.Allocator, b_conf: config.BrowserConfig) bool {
+    const stop_slot = getPortSlot(b_conf.target_port);
+    stop_slot.stopping.store(true, .release);
+    defer stop_slot.stopping.store(false, .release);
     // Serialize with ensureRunning on the same port so a watchdog relaunch cannot interleave
     // with this stop (and have its fresh cdp-sup.pid deleted by our cleanup).
     const port_mutex = acquirePortMutex(b_conf.target_port);
