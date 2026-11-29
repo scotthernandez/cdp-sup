@@ -1567,20 +1567,20 @@ pub const StatusServer = struct {
                 continue;
             }
 
+            if (self.watchdog_service) |wd| wd.setBrowserDesired(b.target_port, false);
             if (launcher.stopBrowser(self.allocator, b)) {
                 self.reaper_service.mutex.lock();
                 self.reaper_service.statuses[i].cull_count += 1;
                 self.reaper_service.mutex.unlock();
                 self.reaper_service.markStopped(i);
                 self.guid_map.prunePort(b.target_port, self.allocator);
-                if (self.watchdog_service) |wd| {
-                    wd.setBrowserDesired(b.target_port, false);
-                }
                 culled_count += 1;
 
                 if (!first) try json_buf.append(self.allocator, ',');
                 first = false;
                 try json_buf.print(self.allocator, "\"{s}\"", .{b.name});
+            } else if (self.watchdog_service) |wd| {
+                wd.setBrowserDesired(b.target_port, true);
             }
         }
 

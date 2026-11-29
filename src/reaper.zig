@@ -798,19 +798,21 @@ pub const ReaperService = struct {
             cull_now,
         )) {
             const idle_limit = @as(i64, self.cfg.watchdog.idle_timeout_seconds);
+            // Clear desired state BEFORE stopping so the watchdog does not see the port drop
+            // and race to relaunch the browser we are intentionally culling.
+            if (self.watchdog_service) |wd| wd.setBrowserDesired(b.target_port, false);
             if (launcher.stopBrowser(self.allocator, b)) {
                 self.mutex.lock();
                 status.cull_count += 1;
                 self.mutex.unlock();
                 self.markStopped(idx);
-                if (self.watchdog_service) |wd| {
-                    wd.setBrowserDesired(b.target_port, false);
-                }
                 std.log.info("[REAPER] Automatically culled idle browser '{s}' (idle for {d}s >= {d}s limit)", .{
                     b.name,
                     cull_now - last_active_snapshot,
                     idle_limit,
                 });
+            } else if (self.watchdog_service) |wd| {
+                wd.setBrowserDesired(b.target_port, true);
             }
         }
     }

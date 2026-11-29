@@ -519,7 +519,21 @@ pub fn ensureRunning(
     std.log.warn("[LAUNCHER] Timed out waiting for {s} to respond on port {d}", .{ b_conf.name, b_conf.target_port });
 }
 
+/// Delete cdp-sup.pid only if it still names `pid`. A concurrent relaunch may have already
+/// written a new anchor for a fresh process; deleting it would orphan that browser.
+fn deletePidFileIfMatches(allocator: std.mem.Allocator, data_dir: []const u8, pid: ?u32) void {
+    const expected = pid orelse return;
+    const current = readPidFile(allocator, data_dir) orelse return;
+    if (current == expected) deletePidFile(data_dir);
+}
+
 pub fn stopBrowser(allocator: std.mem.Allocator, b_conf: config.BrowserConfig) bool {
+    // Serialize with ensureRunning on the same port so a watchdog relaunch cannot interleave
+    // with this stop (and have its fresh cdp-sup.pid deleted by our cleanup).
+    const port_mutex = acquirePortMutex(b_conf.target_port);
+    port_mutex.lock();
+    defer port_mutex.unlock();
+
     if (!isBrowserHealthy(allocator, b_conf.target_host, b_conf.target_port)) {
         return true;
     }
@@ -592,7 +606,7 @@ pub fn stopBrowser(allocator: std.mem.Allocator, b_conf: config.BrowserConfig) b
             const port_down = !isBrowserHealthy(allocator, b_conf.target_host, b_conf.target_port);
             if (pid_exited and port_down) {
                 std.log.info("[LAUNCHER] Browser '{s}' (port {d}) stopped cleanly via Browser.close", .{ b_conf.name, b_conf.target_port });
-                if (resolved_dir) |d| deletePidFile(d);
+                if (resolved_dir) |d| deletePidFileIfMatches(allocator, d, tracked_pid);
                 return true;
             }
         }
@@ -609,7 +623,7 @@ pub fn stopBrowser(allocator: std.mem.Allocator, b_conf: config.BrowserConfig) b
             std.log.err("[LAUNCHER] Supervised PID {d} for '{s}' failed to exit; retaining cdp-sup.pid", .{ pid, b_conf.name });
             return false;
         }
-        if (resolved_dir) |d| deletePidFile(d);
+        if (resolved_dir) |d| deletePidFileIfMatches(allocator, d, tracked_pid);
         return !isBrowserHealthy(allocator, b_conf.target_host, b_conf.target_port);
     }
 
