@@ -128,6 +128,19 @@ pub const WatchdogService = struct {
         return null;
     }
 
+    pub fn consumeExpiredCooldown(state: *BrowserWatchState, now: i64) bool {
+        if (state.cooldown_until > 0 and now >= state.cooldown_until) {
+            state.cooldown_until = 0;
+            state.consecutive_failures = 0;
+            return true;
+        }
+        return false;
+    }
+
+    pub fn shouldDeferRestartForLiveProcess(live_pid_present: bool, failure_count: u32, max_failures: u32) bool {
+        return live_pid_present and failure_count == 1 and (failure_count + 1) < max_failures;
+    }
+
     pub fn start(self: *WatchdogService) !void {
         const thread = try std.Thread.spawn(.{}, runLoop, .{self});
         thread.detach();
@@ -162,10 +175,14 @@ pub const WatchdogService = struct {
                 // Snapshot state before any blocking network I/O
                 self.mutex.lock();
                 const in_cooldown = now < self.states[i].cooldown_until;
+                const cooldown_expired = if (!in_cooldown) consumeExpiredCooldown(&self.states[i], now) else false;
                 const desired = self.states[i].desired_running;
                 self.mutex.unlock();
 
                 if (in_cooldown) continue;
+                if (cooldown_expired) {
+                    std.log.info("[WATCHDOG] Cooldown expired for {s} (port {d}); resetting failure counter for recovery.", .{ b.name, b.target_port });
+                }
 
                 if (launcher.isBrowserHealthy(self.allocator, b.target_host, b.target_port)) {
                     const adoptable = launcher.isProcessAdoptable(self.allocator, b);
@@ -186,6 +203,8 @@ pub const WatchdogService = struct {
                 if (self.cfg.watchdog.lazy and !desired) {
                     continue;
                 }
+
+                const live_pid = launcher.getLiveTrackedPid(self.allocator, b);
 
                 self.mutex.lock();
                 if ((self.cfg.watchdog.lazy and !self.states[i].desired_running) or (now < self.states[i].cooldown_until)) {
@@ -213,6 +232,17 @@ pub const WatchdogService = struct {
                     continue;
                 }
                 self.mutex.unlock();
+
+                if (shouldDeferRestartForLiveProcess(live_pid != null, failure_count, self.cfg.watchdog.max_consecutive_failures)) {
+                    std.log.warn("[WATCHDOG] Browser {s} (port {d}, PID {d}) missed health check {d}/{d} while process is alive; deferring restart until next sweep", .{
+                        b.name,
+                        b.target_port,
+                        live_pid.?,
+                        failure_count,
+                        self.cfg.watchdog.max_consecutive_failures,
+                    });
+                    continue;
+                }
 
                 // Attempt auto-restart outside the state lock
                 launcher.ensureRunning(self.allocator, b, self.script_engine, true) catch |err| {

@@ -300,6 +300,27 @@ pub fn isProcessAdoptable(allocator: std.mem.Allocator, b_conf: config.BrowserCo
     return false;
 }
 
+pub fn getLiveTrackedPid(allocator: std.mem.Allocator, b_conf: config.BrowserConfig) ?u32 {
+    const resolved_dir = resolveUserDataDir(allocator, b_conf.user_data_dir) catch return null;
+    defer allocator.free(resolved_dir);
+    const pid = readPidFile(allocator, resolved_dir) orelse return null;
+    return if (isPidAlive(pid)) pid else null;
+}
+
+fn cleanupStaleSingletonLocks(data_dir: []const u8) void {
+    if (comptime builtin.os.tag == .windows) return;
+    const names = [_][]const u8{ "SingletonLock", "SingletonSocket", "SingletonCookie" };
+    for (names) |name| {
+        var path_buf: [1024]u8 = undefined;
+        const p = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ data_dir, name }) catch continue;
+        var buf: [1024:0]u8 = undefined;
+        if (p.len >= buf.len) continue;
+        @memcpy(buf[0..p.len], p);
+        buf[p.len] = 0;
+        _ = std.c.unlink(&buf);
+    }
+}
+
 fn reapChildThread(child_in: std.process.Child) void {
     var c = child_in;
     const io_instance = if (builtin.is_test) std.testing.io else main.io;
@@ -504,6 +525,30 @@ pub fn ensureRunning(
             std.log.err("[LAUNCHER] Port {d} is occupied by an unmanaged process (lacks cdp-sup.pid)! Refusing to adopt foreign process.", .{b_conf.target_port});
             return error.PortOccupiedByUnmanagedProcess;
         }
+    }
+
+    const resolved_dir = resolveUserDataDir(allocator, b_conf.user_data_dir) catch null;
+    defer if (resolved_dir) |d| allocator.free(d);
+
+    if (resolved_dir) |d| {
+        if (readPidFile(allocator, d)) |old_pid| {
+            if (isPidAlive(old_pid)) {
+                if (!is_restart) {
+                    std.log.warn("[LAUNCHER] Supervised {s} PID {d} is still alive while port {d} is unresponsive; refusing to spawn duplicate", .{ b_conf.name, old_pid, b_conf.target_port });
+                    return error.SupervisedProcessUnresponsive;
+                }
+                std.log.warn("[LAUNCHER] Supervised {s} PID {d} is alive but unresponsive on port {d}; terminating before restart", .{ b_conf.name, old_pid, b_conf.target_port });
+                terminateSupervisedPid(old_pid);
+                if (isPidAlive(old_pid)) {
+                    std.log.err("[LAUNCHER] Failed to terminate hung {s} PID {d}; aborting restart to preserve cdp-sup.pid", .{ b_conf.name, old_pid });
+                    return error.FailedToTerminateHungBrowser;
+                }
+                deletePidFileIfMatches(allocator, d, old_pid);
+            } else {
+                deletePidFileIfMatches(allocator, d, old_pid);
+            }
+        }
+        cleanupStaleSingletonLocks(d);
     }
 
     try launchBrowser(allocator, b_conf, s_engine, is_restart);

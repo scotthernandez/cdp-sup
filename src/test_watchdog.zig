@@ -210,3 +210,26 @@ test "Reaper: shouldNotifyChallenge deduplicates repeats inside window" {
     try testing.expect(reaper.ReaperService.shouldNotifyChallenge("T1", "T2", 1000, 1200));
     try testing.expect(reaper.ReaperService.shouldNotifyChallenge("T1", "T1", 1000, 1700));
 }
+
+test "Watchdog: cooldown expiry resets failures and defers first timeout for live PID" {
+    var st = watchdog.BrowserWatchState{
+        .consecutive_failures = 3,
+        .cooldown_until = 1000,
+        .desired_running = true,
+    };
+
+    try testing.expect(!watchdog.WatchdogService.consumeExpiredCooldown(&st, 999));
+    try testing.expectEqual(@as(u32, 3), st.consecutive_failures);
+    try testing.expectEqual(@as(i64, 1000), st.cooldown_until);
+
+    try testing.expect(watchdog.WatchdogService.consumeExpiredCooldown(&st, 1000));
+    try testing.expectEqual(@as(u32, 0), st.consecutive_failures);
+    try testing.expectEqual(@as(i64, 0), st.cooldown_until);
+
+    try testing.expect(!watchdog.WatchdogService.consumeExpiredCooldown(&st, 1050));
+
+    try testing.expect(watchdog.WatchdogService.shouldDeferRestartForLiveProcess(true, 1, 3));
+    try testing.expect(!watchdog.WatchdogService.shouldDeferRestartForLiveProcess(false, 1, 3));
+    try testing.expect(!watchdog.WatchdogService.shouldDeferRestartForLiveProcess(true, 2, 3));
+    try testing.expect(!watchdog.WatchdogService.shouldDeferRestartForLiveProcess(true, 1, 2));
+}
