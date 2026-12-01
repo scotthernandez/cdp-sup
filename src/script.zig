@@ -948,6 +948,113 @@ pub const ScriptEngine = struct {
             \\    return typeof prop === 'string' ? globalThis.env(prop) : undefined;
             \\  }
             \\});
+            \\globalThis.hasChallengeNotifier = function() {
+            \\  return Boolean((env('GOTIFY_URL') && env('GOTIFY_TOKEN')) || (env('TELEGRAM_BOT_TOKEN') && env('TELEGRAM_CHAT_ID')));
+            \\};
+            \\globalThis.notifyChallenge = function(ctx) {
+            \\  const bName = (ctx && ctx.browser && ctx.browser.name) ? ctx.browser.name : 'browser';
+            \\  const kind = (ctx && ctx.challenge) ? ctx.challenge : 'generic';
+            \\  const title = (ctx && ctx.tab && ctx.tab.title) ? ctx.tab.title : '';
+            \\  const tabUrl = (ctx && ctx.tab && ctx.tab.url) ? ctx.tab.url : '';
+            \\  const hostLabel = env('CDP_HOST_LABEL') || 'cdp-sup';
+            \\  const uiUrl = env('CDP_UI_URL') || '';
+            \\  const pubUrl = (env('CDP_PUBLIC_URL') || '').replace(/\/+$/, '');
+            \\
+            \\  console.log(`[SENTINEL ALERT] ${kind} detected on ${bName}: "${title}"`);
+            \\  if ((ctx && ctx.dry_run) || globalThis.__CDP_DRY_RUN || !hasChallengeNotifier()) {
+            \\    return;
+            \\  }
+            \\
+            \\  const lines = [
+            \\    `Host: ${hostLabel}`,
+            \\    `Browser: ${bName} (${kind})`,
+            \\    title ? `Title: ${title}` : '',
+            \\    tabUrl ? `Page: ${tabUrl}` : '',
+            \\    uiUrl ? `UI: ${uiUrl}` : '',
+            \\    pubUrl ? `Resolve: ${pubUrl}/resolve?browser=${encodeURIComponent(bName)}` : '',
+            \\    pubUrl ? `Rotate: ${pubUrl}/rotate?browser=${encodeURIComponent(bName)}&restart=true` : ''
+            \\  ].filter(Boolean);
+            \\  const bodyText = lines.join('\\n');
+            \\
+            \\  const gUrl = env('GOTIFY_URL');
+            \\  const gToken = env('GOTIFY_TOKEN');
+            \\  if (gUrl && gToken) {
+            \\    const sep = gUrl.indexOf('?') >= 0 ? '&' : '?';
+            \\    const prio = Number(env('GOTIFY_PRIORITY') || '8');
+            \\    fetch(`${gUrl}${sep}token=${gToken}`, {
+            \\      method: 'POST',
+            \\      headers: { 'Content-Type': 'application/json' },
+            \\      body: JSON.stringify({
+            \\        title: `[cdp-sup] ${hostLabel}: ${kind} challenge (${bName})`,
+            \\        message: bodyText,
+            \\        priority: prio,
+            \\        extras: { 'client::display': { contentType: 'text/plain' } }
+            \\      }),
+            \\      async: true
+            \\    });
+            \\  }
+            \\
+            \\  const tgEnabled = env('TELEGRAM_ENABLED');
+            \\  const tgToken = env('TELEGRAM_BOT_TOKEN');
+            \\  const tgChat = env('TELEGRAM_CHAT_ID');
+            \\  if (tgToken && tgChat && tgEnabled !== 'false') {
+            \\    const payload = {
+            \\      chat_id: tgChat,
+            \\      text: `[cdp-sup] ${hostLabel} - ${kind} challenge\\n${bodyText}`,
+            \\      disable_web_page_preview: true
+            \\    };
+            \\    const tgThread = env('TELEGRAM_THREAD_ID');
+            \\    if (tgThread) {
+            \\      const tid = Number(tgThread);
+            \\      if (!Number.isNaN(tid) && tid > 0) payload.message_thread_id = tid;
+            \\    }
+            \\    fetch(`https://api.telegram.org/bot${tgToken}/sendMessage`, {
+            \\      method: 'POST',
+            \\      headers: { 'Content-Type': 'application/json' },
+            \\      body: JSON.stringify(payload),
+            \\      async: true
+            \\    });
+            \\  }
+            \\};
+            \\globalThis.findBrowser = function(name) {
+            \\  const platform = (typeof process !== 'undefined' && process.platform) || 'win32';
+            \\  const target = (name || '').toLowerCase();
+            \\  const envKey = `${target.toUpperCase()}_PATH`;
+            \\  if (process.env && process.env[envKey]) {
+            \\    const custom = process.env[envKey];
+            \\    if (fs.existsSync(custom)) return custom;
+            \\  }
+            \\  const winProgFiles = (process.env && process.env.ProgramFiles) || 'C:\\Program Files';
+            \\  const winProgFilesX86 = (process.env && process.env['ProgramFiles(x86)']) || 'C:\\Program Files (x86)';
+            \\  const winLocalApp = (process.env && process.env.LOCALAPPDATA) || '';
+            \\  const registry = {
+            \\    chrome: {
+            \\      win32: [winProgFiles + '\\Google\\Chrome\\Application\\chrome.exe', winProgFilesX86 + '\\Google\\Chrome\\Application\\chrome.exe', winLocalApp + '\\Google\\Chrome\\Application\\chrome.exe'],
+            \\      darwin: ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'],
+            \\      linux: ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser']
+            \\    },
+            \\    edge: {
+            \\      win32: [winProgFilesX86 + '\\Microsoft\\Edge\\Application\\msedge.exe', winProgFiles + '\\Microsoft\\Edge\\Application\\msedge.exe'],
+            \\      darwin: ['/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'],
+            \\      linux: ['/usr/bin/microsoft-edge', '/usr/bin/microsoft-edge-stable']
+            \\    },
+            \\    brave: {
+            \\      win32: [winProgFiles + '\\BraveSoftware\\Brave-Browser\\Application\\brave.exe', winLocalApp + '\\BraveSoftware\\Brave-Browser\\Application\\brave.exe'],
+            \\      darwin: ['/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'],
+            \\      linux: ['/usr/bin/brave-browser', '/usr/bin/brave']
+            \\    },
+            \\    chromium: {
+            \\      win32: [winLocalApp + '\\Chromium\\Application\\chrome.exe', winProgFiles + '\\Chromium\\Application\\chrome.exe'],
+            \\      darwin: ['/Applications/Chromium.app/Contents/MacOS/Chromium'],
+            \\      linux: ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium']
+            \\    }
+            \\  };
+            \\  const candidates = (registry[target] && registry[target][platform]) || [];
+            \\  for (let i = 0; i < candidates.length; i++) {
+            \\    if (fs.existsSync(candidates[i])) return candidates[i];
+            \\  }
+            \\  return null;
+            \\};
         ;
         const p_val = qjs.JS_Eval(self.ctx, prelude.ptr, prelude.len, "<prelude>", qjs.JS_EVAL_TYPE_GLOBAL);
         defer qjs.JS_FreeValue(self.ctx, p_val);

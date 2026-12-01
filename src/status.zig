@@ -1361,7 +1361,8 @@ pub const StatusServer = struct {
         const query = req.query() catch null;
         const target_name = if (query) |q| q.get("browser") else null;
         const tab_id = if (query) |q| (q.get("tab_id") orelse "") else "";
-        const title = if (query) |q| (q.get("title") orelse "Challenge Reported") else "Challenge Reported";
+        const kind = if (query) |q| (q.get("challenge") orelse q.get("reason")) else null;
+        const title = if (query) |q| (q.get("title") orelse (kind orelse "Challenge Reported")) else "Challenge Reported";
         const url = if (query) |q| (q.get("url") orelse "") else "";
 
         var chosen_idx: ?usize = null;

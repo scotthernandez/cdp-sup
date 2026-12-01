@@ -181,7 +181,22 @@ async function main() {
     console.log('PASS [1/7] /health & /status baseline');
 
     // 2. /json/version spec-compliant browser URL across all User-Agents (and side-effect-free)
-    const { json: listBeforeVer } = await httpJson(`${GATEWAY_URL}/json/list`);
+    const getPageIds = async () => {
+      const { json } = await httpJson(`${GATEWAY_URL}/json/list`);
+      return json
+        .filter((t) => t.type === 'page')
+        .map((t) => t.id)
+        .sort();
+    };
+    await pollUntil(async () => {
+      const first = await getPageIds();
+      if (first.length < 1) return false;
+      await new Promise((r) => setTimeout(r, 250));
+      const second = await getPageIds();
+      return first.length === second.length && first.every((id, idx) => id === second[idx]);
+    }, 6000, 150, 'cold-start page target settle');
+
+    const pagesBeforeVer = await getPageIds();
     for (const ua of ['node', 'curl/8.5.0', 'Python-urllib/3.12', 'Playwright/1.50.0']) {
       const { res, json: ver } = await httpJson(`${GATEWAY_URL}/json/version`, {
         headers: { 'User-Agent': ua },
@@ -192,8 +207,8 @@ async function main() {
         `UA="${ua}" received non-browser URL: ${ver.webSocketDebuggerUrl}`,
       );
     }
-    const { json: listAfterVer } = await httpJson(`${GATEWAY_URL}/json/list`);
-    assert.equal(listAfterVer.length, listBeforeVer.length, 'GET /json/version must not open tabs');
+    const pagesAfterVer = await getPageIds();
+    assert.deepEqual(pagesAfterVer, pagesBeforeVer, 'GET /json/version must not open tabs');
 
     const { json: verPageOpt } = await httpJson(`${GATEWAY_URL}/json/version?target=page`, {
       headers: { 'User-Agent': 'curl/8.5.0' },

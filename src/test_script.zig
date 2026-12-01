@@ -487,3 +487,31 @@ test "ScriptEngine: parseDotEnvContent populates env() and process.env" {
     try testing.expect(action == .await_human);
     try testing.expectEqual(@as(u32, 420), action.await_human);
 }
+
+
+test "ScriptEngine: custom config inherits prelude helpers findBrowser and notifyChallenge" {
+    const allocator = testing.allocator;
+    const tmp_path = "/tmp/test_custom_prelude_helpers.js";
+    {
+        const f = try std.Io.Dir.cwd().createFile(std.testing.io, tmp_path, .{});
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io,
+            \\function configure_browsers() {
+            \\  return [{ name: "chrome", target_port: 9222, enabled: true }];
+            \\}
+            \\function on_challenge(ctx) {
+            \\  notifyChallenge(ctx);
+            \\  return { action: "await_human", hold_seconds: 300 };
+            \\}
+        );
+    }
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, tmp_path) catch {};
+
+    var engine = try script.ScriptEngine.init(allocator, tmp_path);
+    defer engine.deinit();
+
+    try testing.expect(engine.evalRaw("typeof findBrowser === 'function' && typeof notifyChallenge === 'function' && typeof hasChallengeNotifier === 'function'"));
+    const action = engine.evalChallengeDetailed("chrome", 9222, "TAB9", "Security Check", "https://example.com", "cloudflare");
+    try testing.expect(action == .await_human);
+    try testing.expectEqual(@as(u32, 300), action.await_human);
+}
