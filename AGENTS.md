@@ -1,97 +1,89 @@
 # AGENTS.md — cdp-sup
 
-This document outlines the architectural boundaries, system invariants, security/privacy constraints, and operational mandates for AI agents, models, and automated harnesses (including Antigravity, Hermes, and Pi) working in the `cdp-sup` codebase.
+This document defines the architecture, engineering standards, tech/code decision rules, safety invariants, and validation workflow for AI agents working in `cdp-sup`.
+
+> **Local Environment Guidance**: If `AGENTS.local.md` (gitignored, repo root) exists, read it at session start for machine-local toolchains, local configuration, and deployment workflows. **Never** copy local paths, usernames, hostnames, LAN IPs, or secrets from `AGENTS.local.md` into tracked files or commits.
 
 ---
 
-## 1. Purpose & System Overview
+## 1. System Overview & Module Map
 
-`cdp-sup` is a lightweight, high-performance Chrome DevTools Protocol (CDP) supervisor, reverse-proxy gateway, and anti-bot watchdog written in Zig and scriptable via an embedded QuickJS engine.
+`cdp-sup` is a lightweight Chrome DevTools Protocol (CDP) supervisor, HTTP/WebSocket reverse-proxy gateway, and anti-bot sentinel written in **Zig (`0.17.0`)** with an embedded QuickJS scripting engine (`vendor/quickjs`).
 
-Key capabilities:
-- Single gateway entrypoint (default port `9220`) for automation clients.
-- Multi-browser instance pooling with dynamic discovery across all major Chromium-based browsers.
-- On-demand / lazy activation: launches browser processes only when needed.
-- Anti-bot / CAPTCHA sentinel reaction with automated session failover.
-- Orphan and blank tab hygiene/reaping while safeguarding active workflows.
-
----
-
-## 2. Architectural Boundaries: Mechanism vs. Policy
-
-Maintain a strict separation between mechanism (native engine) and policy (user configuration):
-
-### A. Mechanism belongs in Native Zig (`src/`)
-- Process lifecycle management, PID tracking, and graceful signal handling (`launcher.zig`, `watchdog.zig`).
-- High-throughput TCP proxying, streaming WebSocket frame tunneling, and connection multiplexing (`bridge.zig`, `http.zig`, `net_util.zig`).
-- Low-level telemetry metrics: tracking `last_active_time`, `request_count`, and `error_count` per browser instance (`reaper.zig`, `status.zig`).
-- Load-balancing and tie-breaking algorithms: routing to the least-loaded healthy browser with Most Recently Used (MRU) priority (`status.zig`).
-- Memory safety: using sentinel-terminated buffers (`allocSentinel(u8, size, 0)`) for QuickJS token lookahead safety and allocator parity (`script.zig`).
-
-### B. Policy belongs in User JavaScript (`src/default_config.js` / `config.js`)
-- Declarative lifecycle hooks:
-  - `configure_browsers(configured, ctx)`: topology and executable discovery/enrichment.
-  - `route(ctx)`: session routing and failover policy.
-  - `on_challenge(ctx)`: anti-bot challenge reaction (e.g. Cloudflare sentinel).
-  - `should_reap(ctx)`: tab hygiene decisions.
-  - `init_browser(ctx)`: CLI arguments and flag configuration.
-  - `test(assert)`: dry-run self-test assertions.
-- Custom domain affinity overrides (e.g. routing specific domains to specific browsers).
-- **Zero User-Space Accounting Boilerplate**: User-facing JS hooks must **never** maintain internal state dictionaries, request counters, or manual timestamp tracking. All telemetry is managed natively by Zig and exposed read-only in `ctx.browsers`. Default routing hooks should delegate to `ctx.strategy.least_tabs`.
+| File | Responsibility |
+| :--- | :--- |
+| `src/main.zig` | CLI parsing (`--config`, `--bind`, `--idle-timeout`, `--log-file`, `--env-file`, `--init`, `--force`, `--test`), instance lock (`./data/cdp-sup.lock`), startup/shutdown. |
+| `src/config.zig` | Supervisor defaults, CLI precedence (`applyAndFinalize`), positive validation (`InvalidConfig`), gateway port conflict checks, non-overlapping dynamic port allocation. |
+| `src/script.zig` | QuickJS runtime, cross-thread locking (`lockJs()`), `.env` loading, host primitives (`fetch`, `exec`, `env`, `sleep`, `load`, `findBrowser`, `discoverBrowsers`), per-file & `load()` hook chaining, `--test` dry-run runner. |
+| `src/default_config.js` | Embedded fallback JS policy (`configure`, `route`, `on_challenge`, `should_reap`, `init_browser`, `test`). |
+| `src/launcher.zig` | Process spawn/stop, PID anchor files (`cdp-sup.pid`), unmanaged detection, recursive profile dir creation, Windows `CommandLineToArgvW` quoting. |
+| `src/watchdog.zig` | Background health loop, lazy start guard, crash-loop cooldowns, hung-PID deferred restart/termination. |
+| `src/reaper.zig` | Tab/browser hygiene, blank/orphan tab reaping, idle browser culling, case-insensitive challenge detection & `on_challenge` sentinel orchestration. |
+| `src/status.zig` | `httpz` unified gateway (default `:9220`), `/json/*` CDP endpoints, `/devtools/*` WS tunneling, `/status`, `/metrics`, `/cull`/`/sleep`, ephemeral `/devtools/page/new`. |
+| `src/bridge.zig`, `http.zig`, `net_util.zig` | Async WS pipe tunneling, lightweight HTTP client, socket probes & IPv4 utilities. |
+| `src/sync.zig`, `time.zig`, `root.zig` | Cross-platform mutexes (`SRWLOCK` / `pthread_mutex_t`), monotonic/wall timestamps, unit test root (`refAllDecls`). |
+| `tests/cdp_compliance_e2e.mjs` | Live Node.js E2E CDP compliance suite against a running supervisor gateway. |
+| `scripts/` | Windows Scheduled Task registration helpers (`register_task.ps1`, `unregister_task.ps1`). |
+| `docs/SPEC.md` | Authoritative behavioral specification (CLI flags, hooks, defaults, lifecycle, unmanaged handling). |
 
 ---
 
-## 3. Dynamic Topology & Zero Hardcoded Fallbacks
+## 2. Engineering Standards & Tech/Code Choices
 
-- **No Hardcoded Browsers or Ports**: Never hardcode browser names, executable paths, or fallback port numbers in native Zig or JS logic.
-- **Dynamic Engine Discovery**: Automatically detect all standard CDP-compatible Chromium engines (Google Chrome, Microsoft Edge, Brave, Chromium, Vivaldi, Opera/Opera GX, Arc, Thorium) across Windows, Linux, and macOS.
-- **Dynamic Port Allocation**: Instance ports must be dynamically assigned based on `base_port` (default `9222`) plus offsets if not explicitly pinned in user configuration.
+### Mechanism vs. Policy Boundary
+- **Native Zig (`src/`) owns mechanism**: process lifecycle, PID anchors, per-port and QuickJS mutexes, HTTP/WS proxying, telemetry counters (`last_active_time`, `request_count`, `error_count`, `spawn_count`, `cull_count`), load-balancing algorithms (`least_tabs`, `round_robin`, `first_healthy`), and validation.
+- **User JavaScript (`default_config.js` / `config.js`) owns policy**: declarative hooks (`configure`, `route`, `on_challenge`, `on_challenge_resolved`, `should_reap`, `init_browser`, `test`).
+- **Zero User-Space Accounting**: Never ask JS hooks to track request counts, error counts, or timestamps; read native telemetry from `ctx.browsers` instead.
 
----
+### Clean Replacements & Explicit Precedence
+- **JS-Only Configuration**: All runtime configuration lives in CLI flags, `.env`, or JS hooks. Prefer one canonical hook or flag over compatibility aliases — defining removed legacy hooks (`configure_browsers` or `on_launch`) is a hard startup/`--test` error.
+- **Authoritative Precedence**: Keep `CLI flags > configure(cfg) chain > built-in defaults` and `.env` precedence aligned with [`docs/SPEC.md`](docs/SPEC.md).
 
-## 4. Lazy Activation, Connection Reuse & Culling Contract
+### Dynamic Topology & Minimal Dependencies
+- **No Hardcoded Browsers or Fallback Ports**: Never hardcode browser names, executable paths, or port numbers in native Zig logic. Discover host engines dynamically via `findBrowser()` / `discoverBrowsers()` and allocate `target_port == 0` entries sequentially from `base_port` (skipping `status_port` and pinned ports; rejecting `target_port == status_port`).
+- **Keep Dependencies Minimal**: Stick to Zig `std`, `httpz`, and vendored `vendor/quickjs`. Avoid adding heavy libraries or external runtimes.
 
-- In lazy mode (`--lazy`), the system must **never** spawn a dormant browser if any healthy browser instance is already running.
-- Routing strategies (`least_tabs`) must resolve ties using the Most Recently Used (`last_active_time`) instance to maximize resource reuse and keep browser memory footprint minimal.
-- Dormant browser instances should only be spawned on cold start (no healthy instances exist) or when failover demands an alternate instance.
-- **On-Demand & Background Culling**:
-  - The gateway exposes `POST /cull` (and `/sleep`) to gracefully terminate idle browser processes via the standard CDP `Browser.close` frame without touching unrelated host processes.
-  - Supports query filters: `?browser=<name>`, `?force=true`, `?idle_seconds=<threshold>`.
-  - An optional `--idle-timeout <seconds>` flag enables automatic background culling for browsers that have been idle with $\le 1$ tab.
-  - Culled browsers transition back to dormant state (`is_healthy = false`), freeing 100% of their RAM, and are woken up seamlessly on the next client request.
-- **Process Ownership & Adoption Safety Contract**:
-  - **No Unmanaged Adoption**: Manually started or personal user browsers (even if listening on a debugging port) will **NEVER** be adopted, hijacked, reaped, or managed by `cdp-sup`.
-  - **Verified PID Anchor**: Adoption across `cdp-sup` restarts/upgrades strictly requires a verified PID anchor in `./data/<browser_name>/cdp-sup.pid` matching an active, living process on the host OS.
-  - **Seamless Upgrade**: When `cdp-sup` restarts or is upgraded, it runs an initial adoption sweep verifying running `cdp-sup.pid` processes. Verified instances are adopted in `<50ms` with zero tab loss, zero restarts, and zero cookie loss.
-  - **Stale PID Cleanup**: If a `cdp-sup.pid` points to a dead or recycled PID, `cdp-sup` automatically purges the stale file and marks the instance dormant for clean lazy launch.
+### Cross-Platform Parity & Latency Discipline
+- **Windows + POSIX Parity**: Target both Linux and `x86_64-windows` on every change (`CommandLineToArgvW` quoting, Windows `DETACHED_PROCESS` breakaway fallback, recursive `resolveUserDataDir`, Win32/POSIX process checks).
+- **Avoid Redundant Local Probes**: Closed Windows loopback ports stall ~2s in `SYN_SENT` per connect attempt. Check cached health/state before issuing extra TCP probes on known-dormant browsers, and only increment `error_count` after an actual wake/route failure (never on normal lazy cold starts).
 
----
-
-## 5. Privacy, Isolation & Security Mandates
-
-1. **Zero Personal Identifiers**:
-   - Never commit, log, or leak usernames, local home directory paths (`C:\Users\...`, `/home/...`), host MAC addresses, or personal LAN IPs.
-   - Always use generic placeholders in code, documentation, examples, and test fixtures: `127.0.0.1`, `192.168.1.X`, `localhost`, `./data`.
-2. **Strict Project Isolation**:
-   - `cdp-sup` is a completely independent, standalone utility.
-   - Never import, cross-reference, or mention identifiers, files, or concepts from other workspaces or external projects.
-3. **No Unsolicited Git Commits**:
-   - Do not make git commits unless specifically and explicitly instructed by the user. Maintain an uncommitted working tree during iterative development.
-4. **Process Management Safety**:
-   - **Never** execute broad process termination commands (e.g., `Stop-Process -Name chrome`, `taskkill /f /im chrome.exe`), as this can kill personal applications on the user's host machine.
-   - Always target specific process IDs (PIDs) associated with supervised instances, or prompt the user for permission.
+### Zig & QuickJS Safety Invariants
+- **QuickJS Threading**: Always enter `lockJs()` (acquiring the JS mutex and calling `JS_UpdateStackTop`) before touching `JSRuntime`/`JSContext` from worker or background threads.
+- **Sentinel-Terminated `JS_Eval` Buffers**: QuickJS reads 1 byte past script length for lookahead; always allocate `allocSentinel(u8, size, 0)` when passing scripts into `JS_Eval`.
+- **Per-Port Single-Flight Locking**: Guard launch and stop paths with `acquirePortMutex(port)` and `isStopping(port)` so watchdog probes and reaper culls never race on `cdp-sup.pid`.
+- **Allocator, I/O & Log Hygiene**: Pair JS-duplicated config slices (`owned_*`) with `Config.deinit` and verify zero leaks under `std.testing.allocator`. Log negative/validation test paths via `std.log.warn`, not `std.log.err` (Zig's test runner fails builds on `error` logs). Never silently discard critical I/O write failures.
+- **Keep Specs Synchronized**: Update [`docs/SPEC.md`](docs/SPEC.md) and [`docs/CONFIGURATION_AND_HOOKS.md`](docs/CONFIGURATION_AND_HOOKS.md) whenever CLI flags, hooks, defaults, or invariants change.
 
 ---
 
-## 6. Testing & Quality Verification
+## 3. Lifecycle, Lazy Activation & Ownership Contracts
 
-- **Comprehensive Test Coverage**:
-  - Every new feature, hook, or bugfix must include corresponding unit tests in `src/test_*.zig` and assertions in `test(assert)` in `src/default_config.js`.
-- **Pre-Completion Validation Checklist**:
-  1. All Zig unit tests pass cleanly:
-     - Direct test execution: `/tmp/zig-cache/o/<hash>/test` or `zig test src/root.zig ...`
-  2. The Windows binary builds cleanly:
-     - `zig build -Dtarget=x86_64-windows`
-  3. The built binary passes all internal dry-run validations:
-     - `.\zig-out\bin\cdp-sup.exe --test`
-     - `.\zig-out\bin\cdp-sup.exe --test .\examples\modular_config`
+- **Lazy Activation**: Never spawn a dormant browser when healthy alternatives satisfy routing; use `least_tabs` with MRU (`last_active_time`) tie-breaking to minimize active browser footprint.
+- **Safe Culling**: Auto-culling triggers only when no active WebSocket clients, human challenge holds, or protected tabs exist (`docs/SPEC.md`). Clear `desired_running` before `stopBrowser` so watchdog does not relaunch intentionally culled browsers.
+- **Strict Ownership Anchor**: Never adopt, route to, reap, or terminate unmanaged/personal browser processes. Adoption strictly requires an active HTTP endpoint backed by `<user_data_dir>/cdp-sup.pid` containing a live OS PID; stale PID files are automatically purged.
+
+---
+
+## 4. Privacy, Isolation & Safety Mandates
+
+1. **Zero Personal Identifiers**: Never commit, log in repo fixtures, or document real usernames, home directory paths (`C:\Users\...`, `/home/...`), hostnames, MAC addresses, or personal LAN IPs. Use placeholders (`127.0.0.1`, `192.168.1.X`, `localhost`, `./data`).
+2. **Strict Project Isolation**: Never reference or cross-link external projects or workspaces.
+3. **No Unsolicited Git Commits**: Never run `git commit` or `git push` unless explicitly instructed by the user.
+4. **No Broad Process Kills**: Never execute wildcard kills (`Stop-Process -Name chrome`, `taskkill /f /im chrome.exe`, `pkill chrome`) that can terminate personal browser sessions. Target only verified supervised PIDs or the supervisor service/task.
+
+---
+
+## 5. Testing & Pre-Completion Validation Checklist
+
+Every feature, hook change, or bugfix should include unit tests in `src/test_*.zig` (registered in `src/root.zig`) and assertions in `src/default_config.js` `test(assert)`. Before completing work, run (with Zig `0.17.0`):
+
+1. **Native Unit & Conformance Tests** (0 failures, 0 leaked allocations):
+   - `zig build build-test`
+   - `./zig-out/bin/test`
+2. **Release Builds (Native + Windows)**:
+   - `zig build -Doptimize=ReleaseSafe`
+   - `zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe`
+3. **Dry-Run Config Self-Tests**:
+   - `./zig-out/bin/cdp-sup --test`
+   - `./zig-out/bin/cdp-sup --test ./examples/modular_config`
+4. **Privacy Check**: Confirm modified tracked files contain no personal paths, usernames, hostnames, or private IPs.

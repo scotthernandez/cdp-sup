@@ -145,10 +145,13 @@ test "Reaper: blank tab guard, orphan expiration, per-browser isolation, and idl
     try testing.expect(reaper.ReaperService.isOrphanTabExpired(100, 160, 60, 0));
     try testing.expect(!reaper.ReaperService.isOrphanTabExpired(100, 200, 60, 1));
 
-    // 4. Idle-cull allowed when active_ws_count == 0 past timeout, blocked when WS active
-    try testing.expect(!reaper.ReaperService.shouldCullIdleBrowser(300, true, 1, 100, 500));
-    try testing.expect(!reaper.ReaperService.shouldCullIdleBrowser(300, true, 0, 300, 500));
-    try testing.expect(reaper.ReaperService.shouldCullIdleBrowser(300, true, 0, 100, 500));
+    // 4. Idle-cull allowed only when active_ws_count == 0, no non-blank tabs, tabs <= minimum, past timeout
+    try testing.expect(!reaper.ReaperService.shouldCullIdleBrowser(300, true, 1, 1, 0, 1, 100, 500));
+    try testing.expect(!reaper.ReaperService.shouldCullIdleBrowser(300, true, 0, 1, 0, 1, 300, 500));
+    try testing.expect(!reaper.ReaperService.shouldCullIdleBrowser(300, true, 0, 1, 1, 1, 100, 500)); // non-blank tab protects
+    try testing.expect(!reaper.ReaperService.shouldCullIdleBrowser(300, true, 0, 2, 0, 1, 100, 500)); // extra blank tab above keep_minimum_tabs protects
+    try testing.expect(reaper.ReaperService.shouldCullIdleBrowser(300, true, 0, 1, 0, 1, 100, 500));
+    try testing.expect(reaper.ReaperService.shouldCullIdleBrowser(300, true, 0, 0, 0, 1, 100, 500));
 
     // 5. Per-browser tab tracker isolation and WS refcounting
     var browsers = try allocator.alloc(config.BrowserConfig, 2);
@@ -232,4 +235,73 @@ test "Watchdog: cooldown expiry resets failures and defers first timeout for liv
     try testing.expect(!watchdog.WatchdogService.shouldDeferRestartForLiveProcess(false, 1, 3));
     try testing.expect(!watchdog.WatchdogService.shouldDeferRestartForLiveProcess(true, 2, 3));
     try testing.expect(!watchdog.WatchdogService.shouldDeferRestartForLiveProcess(true, 1, 2));
+}
+
+test "Reaper: case-insensitive challenge detection and provider classification" {
+    try testing.expect(reaper.ReaperService.isChallenge("just a moment...", "https://example.com"));
+    try testing.expectEqualStrings("cloudflare", reaper.ReaperService.identifyChallenge("just a moment...", "https://example.com"));
+
+    try testing.expect(reaper.ReaperService.isChallenge("Checking browser", "https://example.com/DATADOME/check"));
+    try testing.expectEqualStrings("datadome", reaper.ReaperService.identifyChallenge("Checking browser", "https://example.com/DATADOME/check"));
+
+    try testing.expect(reaper.ReaperService.isChallenge("Press & Hold to confirm", "https://example.com"));
+    try testing.expectEqualStrings("perimeterx", reaper.ReaperService.identifyChallenge("Press & Hold to confirm", "https://example.com"));
+
+    try testing.expect(reaper.ReaperService.isChallenge("access denied", "https://example.com/_sec/cp_challenge"));
+    try testing.expectEqualStrings("akamai", reaper.ReaperService.identifyChallenge("access denied", "https://example.com/_sec/cp_challenge"));
+
+    try testing.expect(reaper.ReaperService.isChallenge("Loading", "https://example.com/149e9513-01fa-4fb0-aad4-566afd725d1b/2d206a39-8ed7-437e-a3be-862e0f06eea3/kpsdk/fp"));
+    try testing.expectEqualStrings("kasada", reaper.ReaperService.identifyChallenge("Loading", "https://example.com/kpsdk/fp"));
+
+    try testing.expect(reaper.ReaperService.isChallenge("Verify", "https://example.com/recaptcha/api2"));
+    try testing.expectEqualStrings("recaptcha", reaper.ReaperService.identifyChallenge("Verify", "https://example.com/recaptcha/api2"));
+
+    try testing.expect(reaper.ReaperService.isChallenge("bot detection", "https://example.com"));
+    try testing.expectEqualStrings("generic", reaper.ReaperService.identifyChallenge("bot detection", "https://example.com"));
+
+    try testing.expect(!reaper.ReaperService.isChallenge("Dashboard - Example", "https://example.com/app"));
+}
+
+test "Launcher: appendWindowsQuotedArg quotes spaces, embedded quotes, and backslashes" {
+    const allocator = testing.allocator;
+    const launcher = @import("launcher.zig");
+
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "--headless=new", .expected = "--headless=new" },
+        .{ .input = "", .expected = "\"\"" },
+        .{ .input = "C:\\Program Files\\chrome.exe", .expected = "\"C:\\Program Files\\chrome.exe\"" },
+        .{ .input = "foo \"bar\" baz", .expected = "\"foo \\\"bar\\\" baz\"" },
+        .{ .input = "C:\\path with space\\", .expected = "\"C:\\path with space\\\\\"" },
+        .{ .input = "val\\\"quoted", .expected = "\"val\\\\\\\"quoted\"" },
+    };
+
+    for (cases) |tc| {
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(allocator);
+        try launcher.appendWindowsQuotedArg(&buf, allocator, tc.input);
+        try testing.expectEqualStrings(tc.expected, buf.items);
+    }
+}
+
+test "Launcher: resolveUserDataDir creates nested directories and PID anchor round-trips" {
+    const allocator = testing.allocator;
+    const launcher = @import("launcher.zig");
+
+    const base_tmp = "/tmp/cdp_sup_nested_test";
+    const nested = "/tmp/cdp_sup_nested_test/level1/level2/profile";
+    std.Io.Dir.cwd().deleteTree(testing.io, base_tmp) catch {};
+    defer std.Io.Dir.cwd().deleteTree(testing.io, base_tmp) catch {};
+
+    const resolved = try launcher.resolveUserDataDir(allocator, nested);
+    defer allocator.free(resolved);
+
+    try testing.expect(launcher.writePidFile(allocator, resolved, 424242));
+    const read_back = launcher.readPidFile(allocator, resolved);
+    try testing.expectEqual(@as(?u32, 424242), read_back);
+
+    launcher.deletePidFile(resolved);
+    try testing.expect(launcher.readPidFile(allocator, resolved) == null);
+
+    // Missing parent directory returns false instead of silently succeeding
+    try testing.expect(!launcher.writePidFile(allocator, "/tmp/cdp_sup_missing_dir_xyz/nope", 12345));
 }

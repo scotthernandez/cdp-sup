@@ -14,6 +14,84 @@ pub const TrackedTab = struct {
     idle_since: i64 = 0,
 };
 
+pub const BlockedTab = struct {
+    id: []u8,
+    title: []u8,
+    url: []u8,
+    challenge: []const u8,
+    detected_at: i64,
+};
+
+fn freeBlockedTabs(allocator: std.mem.Allocator, list: *std.ArrayList(BlockedTab)) void {
+    for (list.items) |bt| {
+        allocator.free(bt.id);
+        allocator.free(bt.title);
+        allocator.free(bt.url);
+    }
+    list.clearRetainingCapacity();
+}
+
+fn upsertBlockedTab(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList(BlockedTab),
+    id: []const u8,
+    title: []const u8,
+    url: []const u8,
+    challenge: []const u8,
+    now: i64,
+) void {
+    for (list.items) |*bt| {
+        if (std.mem.eql(u8, bt.id, id)) {
+            const new_title = allocator.dupe(u8, title) catch return;
+            const new_url = allocator.dupe(u8, url) catch {
+                allocator.free(new_title);
+                return;
+            };
+            allocator.free(bt.title);
+            allocator.free(bt.url);
+            bt.title = new_title;
+            bt.url = new_url;
+            bt.challenge = challenge;
+            return;
+        }
+    }
+    const id_dup = allocator.dupe(u8, id) catch return;
+    const title_dup = allocator.dupe(u8, title) catch {
+        allocator.free(id_dup);
+        return;
+    };
+    const url_dup = allocator.dupe(u8, url) catch {
+        allocator.free(id_dup);
+        allocator.free(title_dup);
+        return;
+    };
+    list.append(allocator, .{
+        .id = id_dup,
+        .title = title_dup,
+        .url = url_dup,
+        .challenge = challenge,
+        .detected_at = now,
+    }) catch {
+        allocator.free(id_dup);
+        allocator.free(title_dup);
+        allocator.free(url_dup);
+    };
+}
+
+fn removeBlockedTab(allocator: std.mem.Allocator, list: *std.ArrayList(BlockedTab), id: []const u8) void {
+    var i: usize = 0;
+    while (i < list.items.len) {
+        if (std.mem.eql(u8, list.items[i].id, id)) {
+            const removed = list.swapRemove(i);
+            allocator.free(removed.id);
+            allocator.free(removed.title);
+            allocator.free(removed.url);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 pub const BrowserStatus = struct {
     name: []const u8,
     listen_port: u16,
@@ -39,6 +117,7 @@ pub const BrowserStatus = struct {
     user_agent: [128]u8 = @splat(0),
     discovered: bool = false,
     tracked_tabs: std.ArrayList(TrackedTab) = .empty,
+    blocked_tabs: std.ArrayList(BlockedTab) = .empty,
 
     pub fn getProduct(self: *const BrowserStatus) []const u8 {
         const len = std.mem.indexOfScalar(u8, &self.browser_product, 0) orelse self.browser_product.len;
@@ -108,6 +187,8 @@ pub const ReaperService = struct {
         self.running.store(false, .release);
         for (self.statuses) |*st| {
             st.tracked_tabs.deinit(self.allocator);
+            freeBlockedTabs(self.allocator, &st.blocked_tabs);
+            st.blocked_tabs.deinit(self.allocator);
         }
         self.allocator.free(self.statuses);
     }
@@ -210,6 +291,7 @@ pub const ReaperService = struct {
         self.statuses[idx].last_alerted_tab_len = 0;
         self.statuses[idx].last_alerted_time = 0;
         self.statuses[idx].tracked_tabs.clearRetainingCapacity();
+        freeBlockedTabs(self.allocator, &self.statuses[idx].blocked_tabs);
     }
 
     pub fn clearChallengeHold(self: *ReaperService, target_name: ?[]const u8) usize {
@@ -235,6 +317,7 @@ pub const ReaperService = struct {
             st.last_alerted_tab_len = 0;
             st.last_alerted_time = 0;
             @memset(&st.last_challenge_title, 0);
+            freeBlockedTabs(self.allocator, &st.blocked_tabs);
             self.mutex.unlock();
 
             if (had_challenge) {
@@ -262,6 +345,9 @@ pub const ReaperService = struct {
         const now = time.getTimestamp();
         const dedup_key = if (tab_id.len > 0) tab_id else if (url.len > 0) url else "__external__";
 
+        var metrics = std.ArrayList(script.BrowserMetric).empty;
+        defer metrics.deinit(self.allocator);
+
         self.mutex.lock();
         const prev_id = status.last_alerted_tab_id[0..status.last_alerted_tab_len];
         const should_eval = shouldNotifyChallenge(prev_id, dedup_key, status.last_alerted_time, now);
@@ -269,6 +355,7 @@ pub const ReaperService = struct {
         @memset(&status.last_challenge_title, 0);
         const title_copy = @min(title.len, 127);
         @memcpy(status.last_challenge_title[0..title_copy], title[0..title_copy]);
+        upsertBlockedTab(self.allocator, &status.blocked_tabs, dedup_key, title, url, identifyChallenge(title, url), now);
         if (should_eval) {
             const key_copy = @min(dedup_key.len, 63);
             @memset(&status.last_alerted_tab_id, 0);
@@ -276,6 +363,19 @@ pub const ReaperService = struct {
             status.last_alerted_tab_len = key_copy;
             status.last_alerted_time = now;
             status.challenge_count += 1;
+
+            for (self.statuses) |*st| {
+                const in_cooldown = if (self.watchdog_service) |wd| wd.isBrowserInCooldown(st.target_port) else false;
+                metrics.append(self.allocator, .{
+                    .name = st.name,
+                    .target_port = st.target_port,
+                    .is_healthy = st.is_healthy and !in_cooldown,
+                    .tab_count = st.tab_count,
+                    .last_active_time = st.last_active_time,
+                    .request_count = st.request_count,
+                    .error_count = st.error_count,
+                }) catch {};
+            }
         }
         self.mutex.unlock();
 
@@ -284,7 +384,15 @@ pub const ReaperService = struct {
         }
 
         const kind = identifyChallenge(title, url);
-        const action = self.script_engine.evalChallengeDetailed(b.name, b.target_port, tab_id, title, url, kind);
+        const action = self.script_engine.evalChallengeWithBrowsers(
+            b.name,
+            b.target_port,
+            tab_id,
+            title,
+            url,
+            kind,
+            metrics.items,
+        );
 
         switch (action) {
             .await_human => |raw_hold| {
@@ -353,11 +461,15 @@ pub const ReaperService = struct {
         idle_timeout_seconds: u32,
         is_healthy: bool,
         active_ws_count: usize,
+        tab_count: usize,
+        non_blank_tab_count: usize,
+        keep_minimum_tabs: usize,
         last_active_time: i64,
         now: i64,
     ) bool {
         if (idle_timeout_seconds == 0 or !is_healthy) return false;
         if (active_ws_count > 0) return false;
+        if (non_blank_tab_count > 0 or tab_count > keep_minimum_tabs) return false;
         if (last_active_time <= 0) return false;
         return (now - last_active_time) >= @as(i64, idle_timeout_seconds);
     }
@@ -428,7 +540,19 @@ pub const ReaperService = struct {
         }
     }
 
-    fn isChallenge(title: []const u8, url: []const u8) bool {
+    fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+        if (needle.len == 0) return true;
+        if (haystack.len < needle.len) return false;
+        var i: usize = 0;
+        while (i + needle.len <= haystack.len) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn isChallenge(title: []const u8, url: []const u8) bool {
         const title_patterns = [_][]const u8{
             "Just a moment...",
             "Cloudflare",
@@ -444,10 +568,11 @@ pub const ReaperService = struct {
             "Access Blocked",
             "Request Blocked",
             "You have been blocked",
+            "Press & Hold",
         };
 
         for (title_patterns) |p| {
-            if (std.mem.indexOf(u8, title, p) != null) return true;
+            if (containsIgnoreCase(title, p)) return true;
         }
 
         const url_patterns = [_][]const u8{
@@ -460,19 +585,26 @@ pub const ReaperService = struct {
             "arkoselabs",
             "distil_r_captcha",
             "perimeterx",
+            "px-captcha",
+            "/_sec/cp_challenge",
+            "kasada",
+            "kpsdk",
         };
 
         for (url_patterns) |p| {
-            if (std.mem.indexOf(u8, url, p) != null) return true;
+            if (containsIgnoreCase(url, p)) return true;
         }
 
         return false;
     }
 
-    fn identifyChallenge(title: []const u8, url: []const u8) []const u8 {
-        if (std.mem.indexOf(u8, url, "datadome") != null or std.mem.indexOf(u8, title, "DataDome") != null) return "datadome";
-        if (std.mem.indexOf(u8, url, "cloudflare") != null or std.mem.indexOf(u8, url, "cf-chl-") != null or std.mem.indexOf(u8, title, "Cloudflare") != null or std.mem.indexOf(u8, title, "Just a moment...") != null) return "cloudflare";
-        if (std.mem.indexOf(u8, url, "recaptcha") != null or std.mem.indexOf(u8, url, "captcha") != null) return "recaptcha";
+    pub fn identifyChallenge(title: []const u8, url: []const u8) []const u8 {
+        if (containsIgnoreCase(url, "datadome") or containsIgnoreCase(title, "datadome")) return "datadome";
+        if (containsIgnoreCase(url, "cloudflare") or containsIgnoreCase(url, "cf-chl-") or containsIgnoreCase(url, "challenge-platform") or containsIgnoreCase(title, "cloudflare") or containsIgnoreCase(title, "just a moment...") or containsIgnoreCase(title, "attention required")) return "cloudflare";
+        if (containsIgnoreCase(url, "perimeterx") or containsIgnoreCase(url, "px-captcha") or containsIgnoreCase(title, "press & hold")) return "perimeterx";
+        if (containsIgnoreCase(url, "/_sec/cp_challenge") or containsIgnoreCase(title, "access denied") or containsIgnoreCase(title, "request blocked")) return "akamai";
+        if (containsIgnoreCase(url, "kasada") or containsIgnoreCase(url, "kpsdk")) return "kasada";
+        if (containsIgnoreCase(url, "recaptcha") or containsIgnoreCase(url, "captcha") or containsIgnoreCase(url, "arkoselabs") or containsIgnoreCase(url, "distil_r_captcha")) return "recaptcha";
         return "generic";
     }
 
@@ -582,6 +714,11 @@ pub const ReaperService = struct {
         var first_challenge_id: []const u8 = "";
         var first_challenge_title: []const u8 = "";
         var first_challenge_url: []const u8 = "";
+        var new_blocked = std.ArrayList(BlockedTab).empty;
+        defer {
+            freeBlockedTabs(self.allocator, &new_blocked);
+            new_blocked.deinit(self.allocator);
+        }
 
         for (parsed.value) |target| {
             if (!std.mem.eql(u8, target.type, "page")) continue;
@@ -595,6 +732,15 @@ pub const ReaperService = struct {
             }
 
             if (isChallenge(target.title, target.url)) {
+                upsertBlockedTab(
+                    self.allocator,
+                    &new_blocked,
+                    target.id,
+                    target.title,
+                    target.url,
+                    identifyChallenge(target.title, target.url),
+                    now,
+                );
                 if (!has_challenge) {
                     has_challenge = true;
                     first_challenge_id = target.id;
@@ -624,6 +770,7 @@ pub const ReaperService = struct {
                                 } else {
                                     if (non_blank_tab_count > 0) non_blank_tab_count -= 1;
                                 }
+                                removeBlockedTab(self.allocator, &new_blocked, target.id);
                                 self.mutex.lock();
                                 removeTrackedTab(&status.tracked_tabs, target.id);
                                 self.mutex.unlock();
@@ -637,10 +784,20 @@ pub const ReaperService = struct {
         }
 
         self.mutex.lock();
+        // Preserve original detected_at timestamps for tabs that were already blocked
+        for (new_blocked.items) |*nb| {
+            for (status.blocked_tabs.items) |old_bt| {
+                if (std.mem.eql(u8, nb.id, old_bt.id)) {
+                    nb.detected_at = old_bt.detected_at;
+                    break;
+                }
+            }
+        }
+        std.mem.swap(std.ArrayList(BlockedTab), &status.blocked_tabs, &new_blocked);
         pruneTrackedTabs(&status.tracked_tabs, active_ids.items);
         status.tab_count = page_count;
         status.non_blank_tab_count = non_blank_tab_count;
-        status.challenge_detected = has_challenge;
+        status.challenge_detected = status.blocked_tabs.items.len > 0;
         self.mutex.unlock();
 
         // Tab Hygiene: reclaim extra blank tabs AND idle orphaned non-blank tabs on managed browsers
@@ -780,11 +937,13 @@ pub const ReaperService = struct {
             self.mutex.unlock();
         }
 
-        // Process Hygiene: auto-cull idle managed browser when no WS/bridge clients or human challenge holds are active
+        // Process Hygiene: auto-cull idle managed browser when no WS/bridge clients, protected tabs, or human challenge holds are active
         const cull_now = time.getTimestamp();
         const raw_ws_count = status.active_ws_count.load(.acquire);
         self.mutex.lock();
         const healthy_snapshot = status.is_healthy;
+        const tabs_snapshot = status.tab_count;
+        const non_blank_snapshot = status.non_blank_tab_count;
         const last_active_snapshot = status.last_active_time;
         const human_hold_snapshot = status.human_hold_until;
         self.mutex.unlock();
@@ -794,6 +953,9 @@ pub const ReaperService = struct {
             self.cfg.watchdog.idle_timeout_seconds,
             healthy_snapshot,
             effective_ws_for_cull,
+            tabs_snapshot,
+            non_blank_snapshot,
+            self.cfg.reaper.keep_minimum_tabs,
             last_active_snapshot,
             cull_now,
         )) {

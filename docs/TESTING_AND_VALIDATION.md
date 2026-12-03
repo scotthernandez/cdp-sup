@@ -30,26 +30,27 @@ When invoked with `--test`, `cdp-sup` executes an automated 5-stage verification
 ```mermaid
 flowchart TD
     Init["1. Initialize Isolated QuickJS Runtime"] --> Load["2. Load Script or Directory (Alphanumeric Sort)"]
-    Load --> HookCheck["3. Hook Signature Verification\n(configure_browsers, route, on_challenge, should_reap)"]
-    HookCheck --> Simulation["4. Synthetic Simulation Suite\n• Dynamic Discovery Check\n• Initial Route Simulation\n• Failover Bypass Check\n• Challenge Reaction Check\n• Tab Hygiene Guard Floor\n• Launch Flags Check"]
-    Simulation --> UserTests["5. Custom User Assertion Suite\n(Execute test(assert) function)"]
+    Load --> HookCheck["3. Hook Signature Verification\n(configure, route, on_challenge, should_reap, init_browser)"]
+    HookCheck --> Simulation["4. Synthetic Simulation Suite\n• Supervisor & Discovery Check\n• Initial Route Simulation\n• Failover Bypass Check\n• Challenge Reaction Check\n• Tab Hygiene Guard Floor\n• Launch Flags Check"]
+    Simulation --> UserTests["5. Custom User Assertion Suite\n(Execute chained test(assert) hooks)"]
     UserTests --> Report["6. Output Diagnostic Report & Exit Code\n(0 = Success, Error = Failure)"]
 ```
 
 ### 1. Script Parsing & Syntax Integrity
-- Evaluates scripts in an isolated QuickJS context.
+- Evaluates scripts in an isolated QuickJS context, immediately failing on deprecated hooks (`configure_browsers`, `on_launch`).
 - Catches ECMAScript syntax errors, unhandled exceptions, and variable reference issues before runtime.
 
 ### 2. Hook Presence Verification
-- Inspects the global JavaScript scope to verify whether the 4 primary lifecycle hooks are defined:
-  - `configure_browsers`
+- Inspects the global scope and hook chains to verify which lifecycle hooks are defined:
+  - `configure`
   - `route`
   - `on_challenge`
   - `should_reap`
+  - `init_browser`
 
 ### 3. Synthetic Traffic Simulation
 `cdp-sup` generates mock contexts to test how your rules respond to live production traffic patterns:
-- **Browser Discovery**: Confirms `configure_browsers()` returns at least one valid browser configuration with valid profile paths and flags.
+- **Supervisor & Browser Discovery**: Confirms `configure()` resolves valid supervisor settings and at least one valid browser configuration with valid profile paths and flags.
 - **Initial Request Routing**: Simulates an incoming connection with domain affinity hints and confirms the target browser object or strategy is returned.
 - **Failover Bypass**: Simulates a crash or blocker on the primary browser and verifies that `route()` reroutes traffic to an alternate browser rather than re-selecting the failed instance.
 - **Sentinel Reaction**: Simulates a Cloudflare blocker and confirms a valid sentinel action (`'failover'`, `'notify_only'`, or `'ignore'`) is returned.
@@ -57,11 +58,11 @@ flowchart TD
 - **Process Launch Flags**: Simulates process startup and verifies that valid CLI arguments or browser paths are returned.
 
 ### 4. Custom User Assertion Suite (`test(assert)`)
-If a `test(assert)` function is defined in your script, `cdp-sup` injects a test harness and executes all user-defined assertions, reporting exact pass/fail tallies.
+If one or more `test(assert)` functions are defined across your script, modular directory, or `load()` imports, `cdp-sup` injects a test harness and executes the entire chain, reporting exact pass/fail tallies.
 
 ### 5. Exit Code Semantics
 - **Exit Code 0**: All synthetic checks and user assertions passed.
-- **Non-Zero Exit Code**: Rule or assertion failure. Ideal for failing CI/CD deployment pipelines before changes reach production.
+- **Non-Zero Exit Code**: Rule, deprecated-hook, or assertion failure. Ideal for failing CI/CD deployment pipelines before changes reach production.
 
 ---
 
@@ -71,22 +72,22 @@ If a `test(assert)` function is defined in your script, `cdp-sup` injects a test
 =====================================================
    cdp-sup :: Rule Validation & Dry Run Runner       
 =====================================================
-Testing: custom rules file (QuickJS Engine)
+Testing: custom configuration file (QuickJS Engine)
 
-  ✔ [Hook Defined]       configure_browsers()
+  ✔ [Hook Defined]       configure()
   ✔ [Hook Defined]       route()
   ✔ [Hook Defined]       on_challenge()
   ✔ [Hook Defined]       should_reap()
-  ✔ [configure_browsers] configured 3 browser(s) dynamically
-  ✔ [route: initial]     example.com -> chrome (port 9222)
-  ✔ [route: initial]     example.org -> edge (port 9224)
-  ✔ [route: failover]    chrome failover safely bypassed
-  ✔ [on_challenge]       Cloudflare block detected -> returns 'failover'
+  ✔ [Hook Defined]       init_browser()
+  ✔ [configure]          valid supervisor config & 3 browser(s)
+  ✔ [route: initial]     session routed successfully
+  ✔ [route: failover]    failover safely bypassed failed browser
+  ✔ [on_challenge]       Cloudflare block handled -> returns 'failover'
   ✔ [should_reap]        reaps blank tab, protects last tab
-  ✔ [on_launch]          returns valid config (flags: 3, exe: auto)
+  ✔ [init_browser]       returns valid config (flags: 3, exe: auto)
   ✔ [custom test()]     7 user assertions PASSED
 
-Summary: 11 passed, 0 failed (7 custom user assertions)
+Summary: 12 passed, 0 failed (7 custom user assertions)
 ```
 
 ---
@@ -157,7 +158,7 @@ In addition to JavaScript validation, `cdp-sup` includes comprehensive native un
 
 ### Running Zig Tests
 ```bash
-# Build and run all 59 native unit & Tier 1 CDP conformance tests directly:
+# Build and run all 74 native unit & Tier 1 CDP conformance tests directly:
 zig build build-test && ./zig-out/bin/test
 
 # Or run via the Zig test runner:
@@ -166,15 +167,13 @@ zig build test --summary all
 
 ### Subsystems Covered
 - **`src/test_config.zig`**:
-  - `finalizeTopology`: Non-overlapping sequential port assignment from `base_port`.
-  - JSON configuration parsing and default fallback behavior.
+  - `applyAndFinalize` & `finalizeTopology`: `configure(cfg)` supervisor overrides, `CLI > configure() > defaults` precedence, validation (`status_port`, `base_port`, intervals, gateway port conflict), and non-overlapping port assignment from `base_port` skipping `status_port` and pinned ports.
+  - CLI argument validation (`parseCliArgs` flag ordering, missing values, unknown options).
   - `getListenPort`: Automatic fallback to `target_port`.
 - **`src/test_script.zig`**:
-  - Embedded default rules initialization and syntax check.
-  - `route()` domain affinity for Chrome, Edge, and Brave.
-  - Failover bypass verification.
-  - Native host primitives (`env`, `sleep`, `exec`, `fetch`, file I/O).
-  - Cross-thread QuickJS stack-top updates (`evalRoute` from worker threads).
+  - Embedded default configuration initialization, syntax error reporting with `filename:line`, and deprecated hook hard errors (`DeprecatedHookConfigureBrowsers`, `DeprecatedHookOnLaunch`).
+  - Cross-file and `load()` chaining for `configure(cfg)` and `test(assert)`.
+  - `route()` domain affinity, failover bypass, host primitives (`env`, `sleep`, `exec`, `fetch`, file I/O), and cross-thread QuickJS stack-top updates.
 - **`src/test_gateway.zig` & `src/test_cdp_compliance.zig` (Tier 1 Hermetic CDP Conformance)**:
   - Domain hint extraction (`?domain=`, `?session=`), `rewriteWebSocketUrls` (`ws://` & `devtoolsFrontendUrl` `ws=`), and `buildUpstreamNewTabPath` gateway-param stripping.
   - Mock multi-browser `devtools_http_handler` harness verifying `/json/version` User-Agent independence & non-mutation, `?target=page` opt-in, `GET -> PUT /json/new` translation, `resolveTargetPort` cross-browser cache-miss lookup, non-hijacked `/devtools/browser/<guid>` WebSockets, and concurrent ephemeral `/devtools/page/new` isolation/auto-cleanup.

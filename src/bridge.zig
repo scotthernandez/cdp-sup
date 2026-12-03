@@ -90,6 +90,13 @@ pub const BridgeServer = struct {
         }
 
         launcher.ensureRunning(self.allocator, self.browser, self.script_engine, false) catch |err| {
+            if (err == error.PortOccupiedByUnmanagedProcess) {
+                if (self.watchdog_service) |wd| {
+                    wd.setBrowserDesired(self.browser.target_port, false);
+                }
+                std.log.warn("[BRIDGE] Refusing connection to unmanaged browser on port {d} ({s})", .{ self.browser.target_port, self.browser.name });
+                return;
+            }
             std.log.warn("[BRIDGE] Could not ensure {s} is running: {any}", .{ self.browser.name, err });
         };
 

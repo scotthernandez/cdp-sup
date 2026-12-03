@@ -690,9 +690,102 @@ test "CDP Compliance: /challenge triggers await_human hold, /resolve clears, and
     try testing.expectEqual(@as(u16, 200), r_metrics.status_code);
     try testing.expect(std.mem.indexOf(u8, r_metrics.body, "cdp_sup_browser_challenges_total{browser=\"browser_a\"") != null);
 
+    var r_blocked_json = try rawHttpRequest(testing.allocator, h.gw_port, "GET", "/blocked.json", "");
+    defer r_blocked_json.deinit();
+    try testing.expectEqual(@as(u16, 200), r_blocked_json.status_code);
+    try testing.expect(std.mem.indexOf(u8, r_blocked_json.body, "\"blocked_count\": 1") != null);
+    try testing.expect(std.mem.indexOf(u8, r_blocked_json.body, "\"tab_id\": \"CHAL_TAB_1\"") != null);
+
+    var r_blocked_html = try rawHttpRequest(testing.allocator, h.gw_port, "GET", "/blocked", "");
+    defer r_blocked_html.deinit();
+    try testing.expectEqual(@as(u16, 200), r_blocked_html.status_code);
+    try testing.expect(std.mem.indexOf(u8, r_blocked_html.body, "Active Blocked Tabs") != null);
+    try testing.expect(std.mem.indexOf(u8, r_blocked_html.body, "Security Check") != null);
+    try testing.expect(std.mem.indexOf(u8, r_blocked_html.body, "apiUrl('blocked.json')") != null);
+    try testing.expect(std.mem.indexOf(u8, r_blocked_html.body, "href=\"status\"") != null);
+
+    var r_challenges_alias = try rawHttpRequest(testing.allocator, h.gw_port, "GET", "/challenges?format=json", "");
+    defer r_challenges_alias.deinit();
+    try testing.expectEqual(@as(u16, 200), r_challenges_alias.status_code);
+    try testing.expect(std.mem.indexOf(u8, r_challenges_alias.body, "\"tab_id\": \"CHAL_TAB_1\"") != null);
+
     var r_res = try rawHttpRequest(testing.allocator, h.gw_port, "POST", "/resolve?browser=browser_a", "");
     defer r_res.deinit();
     try testing.expectEqual(@as(u16, 200), r_res.status_code);
     try testing.expect(std.mem.indexOf(u8, r_res.body, "\"cleared_count\":1") != null);
     try testing.expect(!h.reaper_service.statuses[0].challenge_detected);
+
+    var r_blocked_after = try rawHttpRequest(testing.allocator, h.gw_port, "GET", "/blocked.json", "");
+    defer r_blocked_after.deinit();
+    try testing.expectEqual(@as(u16, 200), r_blocked_after.status_code);
+    try testing.expect(std.mem.indexOf(u8, r_blocked_after.body, "\"blocked_count\": 0") != null);
+}
+
+test "CDP Compliance: round_robin and first_healthy routing strategies and real request context" {
+    const h = try GatewayHarness.init(testing.allocator);
+    defer h.deinit();
+
+    // 1. round_robin alternates across healthy browsers and passes real path/client_ip
+    try testing.expect(h.script_engine.evalRaw(
+        \\globalThis.__seenPaths = [];
+        \\globalThis.__seenIps = [];
+        \\function route(ctx) {
+        \\  globalThis.__seenPaths.push(ctx.request.path);
+        \\  globalThis.__seenIps.push(ctx.request.client_ip);
+        \\  return ctx.strategy.round_robin;
+        \\}
+        \\true;
+    ));
+
+    var r1 = try rawHttpRequest(testing.allocator, h.gw_port, "GET", "/json/version", "");
+    defer r1.deinit();
+    var r2 = try rawHttpRequest(testing.allocator, h.gw_port, "GET", "/json/list", "");
+    defer r2.deinit();
+
+    try testing.expect(std.mem.indexOf(u8, r1.body, "BR-GUID-A") != null);
+    try testing.expectEqual(@as(usize, 1), h.mock_b.list_hits.load(.acquire));
+    try testing.expect(h.script_engine.evalRaw(
+        \\globalThis.__seenPaths[0] === '/json/version' &&
+        \\globalThis.__seenPaths[1] === '/json/list' &&
+        \\globalThis.__seenIps[0] === '127.0.0.1' &&
+        \\globalThis.__seenIps[1] === '127.0.0.1'
+    ));
+
+    // 2. first_healthy always selects browser_a even when browser_a has more tabs than browser_b
+    h.reaper_service.statuses[0].tab_count = 5;
+    h.reaper_service.statuses[1].tab_count = 0;
+    try testing.expect(h.script_engine.evalRaw(
+        \\function route(ctx) {
+        \\  return ctx.strategy.first_healthy;
+        \\}
+        \\true;
+    ));
+
+    var r3 = try rawHttpRequest(testing.allocator, h.gw_port, "GET", "/json/version", "");
+    defer r3.deinit();
+    var r4 = try rawHttpRequest(testing.allocator, h.gw_port, "GET", "/json/version", "");
+    defer r4.deinit();
+    try testing.expect(std.mem.indexOf(u8, r3.body, "BR-GUID-A") != null);
+    try testing.expect(std.mem.indexOf(u8, r4.body, "BR-GUID-A") != null);
+}
+
+test "CDP Compliance: resolveTargetPort ignores unmanaged backends on cache hit and miss" {
+    const h = try GatewayHarness.init(testing.allocator);
+    defer h.deinit();
+
+    try h.mock_b.seedTarget("UNMANAGED_B_TAB");
+    h.reaper_service.statuses[1].is_unmanaged = true;
+
+    // Cache miss must not scan or return target on unmanaged browser_b
+    var r_miss = try rawHttpRequest(testing.allocator, h.gw_port, "GET", "/json/activate/UNMANAGED_B_TAB", "");
+    defer r_miss.deinit();
+    try testing.expectEqual(@as(u16, 404), r_miss.status_code);
+    try testing.expectEqual(@as(usize, 0), h.mock_b.activate_hits.load(.acquire));
+
+    // Even if previously cached in GuidMap, unmanaged flag blocks routing
+    try h.server.guid_map.put("UNMANAGED_B_TAB", h.mock_b.port, testing.allocator);
+    var r_hit = try rawHttpRequest(testing.allocator, h.gw_port, "GET", "/json/activate/UNMANAGED_B_TAB", "");
+    defer r_hit.deinit();
+    try testing.expectEqual(@as(u16, 404), r_hit.status_code);
+    try testing.expectEqual(@as(usize, 0), h.mock_b.activate_hits.load(.acquire));
 }

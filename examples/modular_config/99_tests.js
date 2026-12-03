@@ -1,4 +1,7 @@
 function test(assert) {
+  const cfg = configure();
+  assert.equal(cfg.browsers.length, 3, 'configure returns 3 browsers');
+
   const b = route({
     status: 'new',
     request: { domain: 'modular.test', client_ip: '127.0.0.1' },

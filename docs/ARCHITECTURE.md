@@ -160,7 +160,7 @@ The launcher is responsible for executing browser binaries, generating profile p
   - Automatically synthesizes core CDP flags:
     ```bash
     --remote-debugging-port=<PORT>
-    --remote-debugging-address=0.0.0.0
+    --remote-debugging-address=127.0.0.1
     --remote-allow-origins=*
     --user-data-dir=<RESOLVED_PROFILE_PATH>
     --no-first-run
@@ -170,10 +170,10 @@ The launcher is responsible for executing browser binaries, generating profile p
     ```
 - **Profile Directory Resolution**:
   - Resolves relative profile paths (e.g. `./data/chrome`) to canonical paths, automatically creating the parent directory structure with `mkdir(0755)`.
-- **Pre-Launch Hook (`init_browser` / `on_launch`)**:
+- **Pre-Launch Hook (`init_browser`)**:
   - Queries QuickJS prior to spawning, allowing dynamic injection of custom proxy flags, user-agent overrides, or crash recovery safe-mode flags.
 - **Startup Health Probing**:
-  - Loops for up to 3 seconds (probing `/json/version` every 200ms) until the browser is confirmed healthy and accepting TCP connections.
+  - Loops for up to 12 seconds (probing `/json/version` every 200ms) until the browser is confirmed healthy and accepting TCP connections.
 
 ### 3. Scripting Engine (`src/script.zig`)
 The scripting engine embeds the lightweight QuickJS C library, compiling directly into the binary without external runtime requirements.
@@ -201,8 +201,8 @@ Eliminates port collision risks by dynamically probing and allocating local sock
   - Returns `true` if bind succeeds (port is free), `false` if occupied.
 - **Sequential Port Hunt (`findNextAvailablePort`)**:
   - Beginning at `base_port` (default `9222`), scans sequentially up to 100 ports until an available, bindable port is secured.
-- **Topology Finalization (`finalizeTopology`)**:
-  - Merges configured browser definitions with discovered host browsers, assigning guaranteed non-overlapping ports.
+- **Topology Finalization (`applyAndFinalize` / `finalizeTopology`)**:
+  - Evaluates the `configure(cfg)` hook chain, enforces CLI precedence (`CLI > configure() > defaults`), validates supervisor settings, and assigns guaranteed non-overlapping ports skipping `status_port` and pinned ports.
 
 ### 5. Health Watchdog & Sentinel (`src/watchdog.zig`)
 The watchdog service ensures high availability and protects against unrecoverable crash loops.

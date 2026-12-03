@@ -102,8 +102,6 @@ pub const qjs = struct {
 };
 
 pub const default_config_js = @embedFile("default_config.js");
-// Alias for backward compatibility if referenced elsewhere
-pub const default_rules_js = default_config_js;
 
 pub const RouteStatus = enum {
     new,
@@ -331,17 +329,50 @@ pub const ReapContext = struct {
     can_reap: bool = false,
 };
 
-pub fn jsConsoleLog(ctx: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
-    _ = this_val;
-    var i: usize = 0;
-    while (i < @as(usize, @intCast(argc))) : (i += 1) {
-        const str = qjs.JS_ToCString(ctx.?, argv[i]);
-        if (str) |s| {
-            defer qjs.JS_FreeCString(ctx.?, s);
-            std.debug.print("{s} ", .{std.mem.span(s)});
+const js_log = std.log.scoped(.js);
+
+fn emitJsConsole(ctx: ?*qjs.JSContext, argc: c_int, argv: [*c]qjs.JSValue, comptime level: std.log.Level) void {
+    var buf: [2048]u8 = undefined;
+    var pos: usize = 0;
+    const count: usize = if (argc > 0) @intCast(argc) else 0;
+    for (0..count) |i| {
+        const str = qjs.JS_ToCString(ctx.?, argv[i]) orelse continue;
+        defer qjs.JS_FreeCString(ctx.?, str);
+        const span = std.mem.span(str);
+        if (pos > 0 and pos < buf.len) {
+            buf[pos] = ' ';
+            pos += 1;
+        }
+        const copy_len = @min(span.len, buf.len - pos);
+        if (copy_len > 0) {
+            @memcpy(buf[pos .. pos + copy_len], span[0..copy_len]);
+            pos += copy_len;
         }
     }
-    std.debug.print("\n", .{});
+    const msg = buf[0..pos];
+    switch (level) {
+        .info => js_log.info("{s}", .{msg}),
+        .warn => js_log.warn("{s}", .{msg}),
+        .err => if (builtin.is_test) js_log.warn("[console.error] {s}", .{msg}) else js_log.err("{s}", .{msg}),
+        .debug => js_log.debug("{s}", .{msg}),
+    }
+}
+
+pub fn jsConsoleLog(ctx: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
+    _ = this_val;
+    emitJsConsole(ctx, argc, argv, .info);
+    return qjs.JS_UNDEFINED;
+}
+
+pub fn jsConsoleWarn(ctx: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
+    _ = this_val;
+    emitJsConsole(ctx, argc, argv, .warn);
+    return qjs.JS_UNDEFINED;
+}
+
+pub fn jsConsoleError(ctx: ?*qjs.JSContext, this_val: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
+    _ = this_val;
+    emitJsConsole(ctx, argc, argv, .err);
     return qjs.JS_UNDEFINED;
 }
 
@@ -369,11 +400,31 @@ pub fn jsSleep(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.
     return qjs.JS_UNDEFINED;
 }
 
+const OwnedHeader = struct {
+    name: []u8,
+    value: []u8,
+};
+
+fn freeOwnedHeaders(allocator: std.mem.Allocator, headers: []const OwnedHeader) void {
+    for (headers) |h| {
+        allocator.free(h.name);
+        allocator.free(h.value);
+    }
+    if (headers.len > 0) allocator.free(headers);
+}
+
+fn isSafeHeaderSegment(s: []const u8) bool {
+    for (s) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return false;
+    }
+    return true;
+}
+
 const AsyncFetchArgs = struct {
     url: []const u8,
     method: []const u8,
     body: ?[]const u8,
-    content_type: ?[]const u8,
+    headers: []const OwnedHeader,
 };
 
 fn runAsyncFetchWorker(args: AsyncFetchArgs) void {
@@ -381,13 +432,19 @@ fn runAsyncFetchWorker(args: AsyncFetchArgs) void {
     defer alloc.free(args.url);
     defer alloc.free(args.method);
     defer if (args.body) |b| alloc.free(b);
-    defer if (args.content_type) |ct| alloc.free(ct);
+    defer freeOwnedHeaders(alloc, args.headers);
 
-    const res = doHttpFetch(alloc, args.url, args.method, args.body, args.content_type);
+    const res = doHttpFetch(alloc, args.url, args.method, args.body, args.headers);
     if (res.body.len > 0) alloc.free(res.body);
 }
 
-fn doHttpFetch(allocator: std.mem.Allocator, url: []const u8, method_str: []const u8, body: ?[]const u8, content_type_opt: ?[]const u8) struct { status: u16, body: []const u8 } {
+fn doHttpFetch(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    method_str: []const u8,
+    body: ?[]const u8,
+    headers: []const OwnedHeader,
+) struct { status: u16, body: []const u8 } {
     const io_instance = if (builtin.is_test) std.testing.io else main.io;
     var client = std.http.Client{
         .allocator = allocator,
@@ -396,33 +453,54 @@ fn doHttpFetch(allocator: std.mem.Allocator, url: []const u8, method_str: []cons
     defer client.deinit();
 
     var method = std.http.Method.GET;
-    if (std.mem.eql(u8, method_str, "POST")) {
+    if (std.ascii.eqlIgnoreCase(method_str, "POST")) {
         method = .POST;
-    } else if (std.mem.eql(u8, method_str, "PUT")) {
+    } else if (std.ascii.eqlIgnoreCase(method_str, "PUT")) {
         method = .PUT;
-    } else if (std.mem.eql(u8, method_str, "DELETE")) {
+    } else if (std.ascii.eqlIgnoreCase(method_str, "DELETE")) {
         method = .DELETE;
-    } else if (std.mem.eql(u8, method_str, "HEAD")) {
+    } else if (std.ascii.eqlIgnoreCase(method_str, "HEAD")) {
         method = .HEAD;
+    } else if (std.ascii.eqlIgnoreCase(method_str, "PATCH")) {
+        method = .PATCH;
     }
 
     var writer_buf: [64 * 1024]u8 = undefined;
     var writer = std.Io.Writer.fixed(&writer_buf);
 
-    const effective_ct: ?[]const u8 = if (content_type_opt) |ct|
-        ct
-    else if (body != null)
-        "application/json"
-    else
-        null;
+    var req_headers = std.http.Client.Request.Headers{};
+    var extra_list = std.ArrayList(std.http.Header).empty;
+    defer extra_list.deinit(allocator);
+
+    var has_ct = false;
+    for (headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "content-type")) {
+            req_headers.content_type = .{ .override = h.value };
+            has_ct = true;
+        } else if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+            req_headers.authorization = .{ .override = h.value };
+        } else if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) {
+            req_headers.user_agent = .{ .override = h.value };
+        } else if (std.ascii.eqlIgnoreCase(h.name, "host")) {
+            req_headers.host = .{ .override = h.value };
+        } else if (std.ascii.eqlIgnoreCase(h.name, "connection")) {
+            req_headers.connection = .{ .override = h.value };
+        } else if (std.ascii.eqlIgnoreCase(h.name, "accept-encoding")) {
+            req_headers.accept_encoding = .{ .override = h.value };
+        } else {
+            extra_list.append(allocator, .{ .name = h.name, .value = h.value }) catch {};
+        }
+    }
+    if (!has_ct and body != null) {
+        req_headers.content_type = .{ .override = "application/json" };
+    }
 
     const res = client.fetch(.{
         .location = .{ .url = url },
         .method = method,
         .payload = body,
-        .headers = .{
-            .content_type = if (effective_ct) |ct| .{ .override = ct } else .default,
-        },
+        .headers = req_headers,
+        .extra_headers = extra_list.items,
         .response_writer = &writer,
         .keep_alive = false,
     }) catch |err| {
@@ -471,14 +549,22 @@ pub fn jsFetch(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.
     defer qjs.JS_FreeCString(ctx.?, url_c);
     const url = std.mem.span(url_c);
 
+    const alloc = std.heap.smp_allocator;
     var method_buf: [16]u8 = undefined;
     var method_str: []const u8 = "GET";
     var body_opt: ?[]const u8 = null;
     var body_c_ptr: ?[*:0]const u8 = null;
     defer if (body_c_ptr) |b_c| qjs.JS_FreeCString(ctx.?, b_c);
-    var ct_buf: [128]u8 = undefined;
-    var ct_opt: ?[]const u8 = null;
     var is_async = false;
+
+    var owned_headers = std.ArrayList(OwnedHeader).empty;
+    defer {
+        for (owned_headers.items) |h| {
+            alloc.free(h.name);
+            alloc.free(h.value);
+        }
+        owned_headers.deinit(alloc);
+    }
 
     if (argc >= 2 and qjs.JS_IsObject(argv[1])) {
         const method_val = qjs.JS_GetPropertyStr(ctx.?, argv[1], "method");
@@ -505,20 +591,64 @@ pub fn jsFetch(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.
             }
         }
 
-        const hdrs_val = qjs.JS_GetPropertyStr(ctx.?, argv[1], "headers");
-        defer qjs.JS_FreeValue(ctx.?, hdrs_val);
-        if (qjs.JS_IsObject(hdrs_val)) {
-            for ([_][*:0]const u8{ "Content-Type", "content-type" }) |hk| {
-                const ct_val = qjs.JS_GetPropertyStr(ctx.?, hdrs_val, hk);
-                defer qjs.JS_FreeValue(ctx.?, ct_val);
-                if (!qjs.JS_IsUndefined(ct_val) and !qjs.JS_IsNull(ct_val)) {
-                    if (qjs.JS_ToCString(ctx.?, ct_val)) |ct_c| {
-                        defer qjs.JS_FreeCString(ctx.?, ct_c);
-                        const ct_span = std.mem.span(ct_c);
-                        const copy_len = @min(ct_span.len, ct_buf.len);
-                        @memcpy(ct_buf[0..copy_len], ct_span[0..copy_len]);
-                        ct_opt = ct_buf[0..copy_len];
-                        break;
+        const flat_val = qjs.JS_GetPropertyStr(ctx.?, argv[1], "__headers_flat");
+        defer qjs.JS_FreeValue(ctx.?, flat_val);
+        if (qjs.JS_IsArray(ctx.?, flat_val) != 0) {
+            const len_val = qjs.JS_GetPropertyStr(ctx.?, flat_val, "length");
+            defer qjs.JS_FreeValue(ctx.?, len_val);
+            var len: i32 = 0;
+            _ = qjs.JS_ToInt32(ctx.?, &len, len_val);
+
+            var idx: i32 = 0;
+            while (idx + 1 < len) : (idx += 2) {
+                const k_val = qjs.JS_GetPropertyUint32(ctx.?, flat_val, @intCast(idx));
+                defer qjs.JS_FreeValue(ctx.?, k_val);
+                const v_val = qjs.JS_GetPropertyUint32(ctx.?, flat_val, @intCast(idx + 1));
+                defer qjs.JS_FreeValue(ctx.?, v_val);
+
+                const k_c = qjs.JS_ToCString(ctx.?, k_val) orelse continue;
+                defer qjs.JS_FreeCString(ctx.?, k_c);
+                const v_c = qjs.JS_ToCString(ctx.?, v_val) orelse continue;
+                defer qjs.JS_FreeCString(ctx.?, v_c);
+
+                const k_span = std.mem.span(k_c);
+                const v_span = std.mem.span(v_c);
+                if (k_span.len == 0 or !isSafeHeaderSegment(k_span) or !isSafeHeaderSegment(v_span)) continue;
+
+                const k_dup = alloc.dupe(u8, k_span) catch continue;
+                const v_dup = alloc.dupe(u8, v_span) catch {
+                    alloc.free(k_dup);
+                    continue;
+                };
+                owned_headers.append(alloc, .{ .name = k_dup, .value = v_dup }) catch {
+                    alloc.free(k_dup);
+                    alloc.free(v_dup);
+                };
+            }
+        } else {
+            const hdrs_val = qjs.JS_GetPropertyStr(ctx.?, argv[1], "headers");
+            defer qjs.JS_FreeValue(ctx.?, hdrs_val);
+            if (qjs.JS_IsObject(hdrs_val)) {
+                for ([_][*:0]const u8{ "Content-Type", "content-type" }) |hk| {
+                    const ct_val = qjs.JS_GetPropertyStr(ctx.?, hdrs_val, hk);
+                    defer qjs.JS_FreeValue(ctx.?, ct_val);
+                    if (!qjs.JS_IsUndefined(ct_val) and !qjs.JS_IsNull(ct_val)) {
+                        if (qjs.JS_ToCString(ctx.?, ct_val)) |ct_c| {
+                            defer qjs.JS_FreeCString(ctx.?, ct_c);
+                            const ct_span = std.mem.span(ct_c);
+                            if (isSafeHeaderSegment(ct_span)) {
+                                const k_dup = alloc.dupe(u8, "Content-Type") catch break;
+                                const v_dup = alloc.dupe(u8, ct_span) catch {
+                                    alloc.free(k_dup);
+                                    break;
+                                };
+                                owned_headers.append(alloc, .{ .name = k_dup, .value = v_dup }) catch {
+                                    alloc.free(k_dup);
+                                    alloc.free(v_dup);
+                                };
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -535,7 +665,6 @@ pub fn jsFetch(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.
         return makeResponse(ctx.?, 200, true, "{\"ok\":true,\"dry_run\":true}", is_async);
     }
 
-    const alloc = std.heap.smp_allocator;
     if (is_async) {
         const url_copy = alloc.dupe(u8, url) catch return qjs.JS_UNDEFINED;
         const method_copy = alloc.dupe(u8, method_str) catch {
@@ -543,19 +672,19 @@ pub fn jsFetch(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.
             return qjs.JS_UNDEFINED;
         };
         const body_copy = if (body_opt) |b| (alloc.dupe(u8, b) catch null) else null;
-        const ct_copy = if (ct_opt) |ct| (alloc.dupe(u8, ct) catch null) else null;
+        const headers_slice = owned_headers.toOwnedSlice(alloc) catch &.{};
 
         const worker_args = AsyncFetchArgs{
             .url = url_copy,
             .method = method_copy,
             .body = body_copy,
-            .content_type = ct_copy,
+            .headers = headers_slice,
         };
         const thread = std.Thread.spawn(.{}, runAsyncFetchWorker, .{worker_args}) catch {
             alloc.free(url_copy);
             alloc.free(method_copy);
             if (body_copy) |b| alloc.free(b);
-            if (ct_copy) |ct| alloc.free(ct);
+            freeOwnedHeaders(alloc, headers_slice);
             return qjs.JS_UNDEFINED;
         };
         thread.detach();
@@ -563,7 +692,7 @@ pub fn jsFetch(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.
         return makeResponse(ctx.?, 200, true, "", true);
     }
 
-    const result = doHttpFetch(alloc, url, method_str, body_opt, ct_opt);
+    const result = doHttpFetch(alloc, url, method_str, body_opt, owned_headers.items);
     defer if (result.body.len > 0) alloc.free(result.body);
 
     return makeResponse(ctx.?, result.status, result.status >= 200 and result.status < 300, result.body, false);
@@ -650,7 +779,29 @@ pub fn jsLoad(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.J
     };
     defer alloc.free(content);
 
+    const global = qjs.JS_GetGlobalObject(ctx.?);
+    defer qjs.JS_FreeValue(ctx.?, global);
+
+    // Isolate caller's configure/test definitions while loading child script so any hooks
+    // defined in the child file are captured into the chain at the load() site.
+    const prev_cfg = qjs.JS_GetPropertyStr(ctx.?, global, "configure");
+    const prev_test = qjs.JS_GetPropertyStr(ctx.?, global, "test");
+    _ = qjs.JS_SetPropertyStr(ctx.?, global, "configure", qjs.JS_UNDEFINED);
+    _ = qjs.JS_SetPropertyStr(ctx.?, global, "test", qjs.JS_UNDEFINED);
+
     const res = qjs.JS_Eval(ctx.?, content.ptr, content.len, path_c, qjs.JS_EVAL_TYPE_GLOBAL);
+
+    if (!qjs.JS_IsException(res)) {
+        const cap_fn = qjs.JS_GetPropertyStr(ctx.?, global, "__captureHooks");
+        defer qjs.JS_FreeValue(ctx.?, cap_fn);
+        if (qjs.JS_IsFunction(ctx.?, cap_fn) != 0) {
+            const cap_res = qjs.JS_Call(ctx.?, cap_fn, global, 0, null);
+            qjs.JS_FreeValue(ctx.?, cap_res);
+        }
+    }
+
+    _ = qjs.JS_SetPropertyStr(ctx.?, global, "configure", prev_cfg);
+    _ = qjs.JS_SetPropertyStr(ctx.?, global, "test", prev_test);
     return res;
 }
 
@@ -701,7 +852,7 @@ pub fn isDirectory(path: []const u8) bool {
     }
 }
 
-pub fn loadConfigDirAlloc(allocator: std.mem.Allocator, dir_path: []const u8) ![:0]u8 {
+pub fn listConfigDirFiles(allocator: std.mem.Allocator, dir_path: []const u8) ![][:0]u8 {
     var filenames = std.ArrayList([]const u8).empty;
     defer {
         for (filenames.items) |name| allocator.free(name);
@@ -762,24 +913,22 @@ pub fn loadConfigDirAlloc(allocator: std.mem.Allocator, dir_path: []const u8) ![
         }
     }.lessThan);
 
-    var concatenated = std.ArrayList(u8).empty;
-    errdefer concatenated.deinit(allocator);
-
-    for (filenames.items) |fname| {
-        var sub_path_buf: [1024]u8 = undefined;
-        const sub_path = try std.fmt.bufPrint(&sub_path_buf, "{s}/{s}", .{ dir_path, fname });
-
-        const file_content = try readFileAlloc(allocator, sub_path, 256 * 1024);
-        defer allocator.free(file_content);
-
-        try concatenated.appendSlice(allocator, "\n// --- File: ");
-        try concatenated.appendSlice(allocator, fname);
-        try concatenated.appendSlice(allocator, " ---\n");
-        try concatenated.appendSlice(allocator, file_content);
-        try concatenated.appendSlice(allocator, "\n");
+    var paths = std.ArrayList([:0]u8).empty;
+    errdefer {
+        for (paths.items) |p| allocator.free(p);
+        paths.deinit(allocator);
     }
 
-    return try concatenated.toOwnedSliceSentinel(allocator, 0);
+    const sep = if (std.mem.endsWith(u8, dir_path, "/") or std.mem.endsWith(u8, dir_path, "\\")) "" else "/";
+    for (filenames.items) |fname| {
+        const total_len = dir_path.len + sep.len + fname.len;
+        const full = try allocator.allocSentinel(u8, total_len, 0);
+        errdefer allocator.free(full);
+        _ = std.fmt.bufPrint(full, "{s}{s}{s}", .{ dir_path, sep, fname }) catch unreachable;
+        try paths.append(allocator, full);
+    }
+
+    return try paths.toOwnedSlice(allocator);
 }
 
 pub fn jsFileExists(ctx: ?*qjs.JSContext, _: qjs.JSValue, argc: c_int, argv: [*c]qjs.JSValue) callconv(.c) qjs.JSValue {
@@ -835,36 +984,90 @@ pub const ScriptEngine = struct {
         // Setup console.log and global helpers (env, sleep, fetch, exec, process.env)
         try self.setupGlobals();
 
-        // Check if custom config file or directory exists
-        var code_to_run: []const u8 = default_config_js;
-        var allocated_code: ?[:0]u8 = null;
-        defer {
-            if (allocated_code) |c| allocator.free(c);
-        }
-
+        var loaded_custom = false;
         if (custom_path.len > 0) {
             if (isDirectory(custom_path)) {
-                if (loadConfigDirAlloc(allocator, custom_path)) |dir_content| {
-                    code_to_run = dir_content;
-                    allocated_code = dir_content;
+                if (listConfigDirFiles(allocator, custom_path)) |files| {
+                    defer {
+                        for (files) |f| allocator.free(f);
+                        allocator.free(files);
+                    }
+                    for (files) |file_path| {
+                        const file_content = try readFileAlloc(allocator, file_path, 256 * 1024);
+                        defer allocator.free(file_content);
+                        try self.evalScriptNamed(file_content, file_path);
+                        self.captureHooks();
+                    }
                     self.is_custom = true;
-                    std.debug.print("[CONFIG] Loaded modular configuration directory from: {s}\n", .{custom_path});
+                    loaded_custom = true;
+                    std.log.info("[CONFIG] Loaded modular configuration directory ({d} files) from: {s}", .{ files.len, custom_path });
                 } else |err| {
-                    std.debug.print("[CONFIG] Failed to load config directory '{s}' ({any}); using embedded default configuration.\n", .{ custom_path, err });
+                    std.log.warn("[CONFIG] Failed to load config directory '{s}' ({any}); using embedded default configuration.", .{ custom_path, err });
                 }
             } else if (readFileAlloc(allocator, custom_path, 256 * 1024)) |content| {
-                code_to_run = content;
-                allocated_code = content;
+                defer allocator.free(content);
+                try self.evalScriptNamed(content, custom_path);
+                self.captureHooks();
                 self.is_custom = true;
-                std.debug.print("[CONFIG] Loaded custom configuration from: {s}\n", .{custom_path});
+                loaded_custom = true;
+                std.log.info("[CONFIG] Loaded custom configuration from: {s}", .{custom_path});
             } else |_| {
-                std.debug.print("[CONFIG] Custom configuration '{s}' not found; using embedded default configuration.\n", .{custom_path});
+                std.log.info("[CONFIG] Custom configuration '{s}' not found; using embedded default configuration.", .{custom_path});
             }
         }
 
-        try self.evalScript(code_to_run);
+        if (!loaded_custom) {
+            try self.evalScriptNamed(default_config_js, "<default_config.js>");
+            self.captureHooks();
+        }
+
+        try self.checkDeprecatedHooks();
+        self.finalizeHooks();
 
         return self;
+    }
+
+    fn captureHooks(self: *ScriptEngine) void {
+        const global = qjs.JS_GetGlobalObject(self.ctx);
+        defer qjs.JS_FreeValue(self.ctx, global);
+
+        const cap_fn = qjs.JS_GetPropertyStr(self.ctx, global, "__captureHooks");
+        defer qjs.JS_FreeValue(self.ctx, cap_fn);
+        if (qjs.JS_IsFunction(self.ctx, cap_fn) != 0) {
+            const res = qjs.JS_Call(self.ctx, cap_fn, global, 0, null);
+            qjs.JS_FreeValue(self.ctx, res);
+        }
+    }
+
+    fn finalizeHooks(self: *ScriptEngine) void {
+        const global = qjs.JS_GetGlobalObject(self.ctx);
+        defer qjs.JS_FreeValue(self.ctx, global);
+
+        const fin_fn = qjs.JS_GetPropertyStr(self.ctx, global, "__finalizeHooks");
+        defer qjs.JS_FreeValue(self.ctx, fin_fn);
+        if (qjs.JS_IsFunction(self.ctx, fin_fn) != 0) {
+            const res = qjs.JS_Call(self.ctx, fin_fn, global, 0, null);
+            qjs.JS_FreeValue(self.ctx, res);
+        }
+    }
+
+    fn checkDeprecatedHooks(self: *ScriptEngine) !void {
+        const global = qjs.JS_GetGlobalObject(self.ctx);
+        defer qjs.JS_FreeValue(self.ctx, global);
+
+        const cb_val = qjs.JS_GetPropertyStr(self.ctx, global, "configure_browsers");
+        defer qjs.JS_FreeValue(self.ctx, cb_val);
+        if (qjs.JS_IsFunction(self.ctx, cb_val) != 0) {
+            std.log.warn("[CONFIG ERROR] 'configure_browsers()' was replaced by 'configure(cfg)'. Please update your configuration.", .{});
+            return error.DeprecatedHookConfigureBrowsers;
+        }
+
+        const ol_val = qjs.JS_GetPropertyStr(self.ctx, global, "on_launch");
+        defer qjs.JS_FreeValue(self.ctx, ol_val);
+        if (qjs.JS_IsFunction(self.ctx, ol_val) != 0) {
+            std.log.warn("[CONFIG ERROR] 'on_launch()' was removed; rename it to 'init_browser(ctx)'.", .{});
+            return error.DeprecatedHookOnLaunch;
+        }
     }
 
     pub fn deinit(self: *ScriptEngine) void {
@@ -879,8 +1082,8 @@ pub const ScriptEngine = struct {
         // 1. console
         const console_obj = qjs.JS_NewObject(self.ctx);
         const log_fn = qjs.JS_NewCFunction(self.ctx, jsConsoleLog, "log", 1);
-        const warn_fn = qjs.JS_NewCFunction(self.ctx, jsConsoleLog, "warn", 1);
-        const err_fn = qjs.JS_NewCFunction(self.ctx, jsConsoleLog, "error", 1);
+        const warn_fn = qjs.JS_NewCFunction(self.ctx, jsConsoleWarn, "warn", 1);
+        const err_fn = qjs.JS_NewCFunction(self.ctx, jsConsoleError, "error", 1);
 
         _ = qjs.JS_SetPropertyStr(self.ctx, console_obj, "log", log_fn);
         _ = qjs.JS_SetPropertyStr(self.ctx, console_obj, "warn", warn_fn);
@@ -894,8 +1097,8 @@ pub const ScriptEngine = struct {
         const sleep_fn = qjs.JS_NewCFunction(self.ctx, jsSleep, "sleep", 1);
         _ = qjs.JS_SetPropertyStr(self.ctx, global, "sleep", sleep_fn);
 
-        const fetch_fn = qjs.JS_NewCFunction(self.ctx, jsFetch, "fetch", 2);
-        _ = qjs.JS_SetPropertyStr(self.ctx, global, "fetch", fetch_fn);
+        const fetch_fn = qjs.JS_NewCFunction(self.ctx, jsFetch, "__native_fetch", 2);
+        _ = qjs.JS_SetPropertyStr(self.ctx, global, "__native_fetch", fetch_fn);
 
         const exec_fn = qjs.JS_NewCFunction(self.ctx, jsExec, "exec", 2);
         _ = qjs.JS_SetPropertyStr(self.ctx, global, "exec", exec_fn);
@@ -920,7 +1123,7 @@ pub const ScriptEngine = struct {
         _ = qjs.JS_SetPropertyStr(self.ctx, process_obj, "arch", qjs.JS_NewStringLen(self.ctx, arch_str.ptr, arch_str.len));
         _ = qjs.JS_SetPropertyStr(self.ctx, global, "process", process_obj);
 
-        // 4. Prelude (Response, process.env proxy, fs.existsSync)
+        // 4. Prelude (Response, fetch wrapper, process.env proxy, fs.existsSync, discovery, notifiers)
         const prelude =
             \\globalThis.__makeResponse = function(status, ok, body, is_async) {
             \\  return {
@@ -939,6 +1142,27 @@ pub const ScriptEngine = struct {
             \\    exit_code: code,
             \\    ok: ok
             \\  };
+            \\};
+            \\globalThis.fetch = function(url, options) {
+            \\  if (options && typeof options === 'object' && options.headers && typeof options.headers === 'object' && !Array.isArray(options.headers)) {
+            \\    const flat = [];
+            \\    const keys = Object.keys(options.headers);
+            \\    for (let i = 0; i < keys.length; i++) {
+            \\      const k = keys[i];
+            \\      const v = options.headers[k];
+            \\      if (v !== undefined && v !== null) {
+            \\        flat.push(String(k), String(v));
+            \\      }
+            \\    }
+            \\    const copy = {};
+            \\    const optKeys = Object.keys(options);
+            \\    for (let i = 0; i < optKeys.length; i++) {
+            \\      copy[optKeys[i]] = options[optKeys[i]];
+            \\    }
+            \\    copy.__headers_flat = flat;
+            \\    return __native_fetch(url, copy);
+            \\  }
+            \\  return __native_fetch(url, options);
             \\};
             \\globalThis.fs = {
             \\  existsSync: globalThis.fileExists
@@ -971,10 +1195,11 @@ pub const ScriptEngine = struct {
             \\    title ? `Title: ${title}` : '',
             \\    tabUrl ? `Page: ${tabUrl}` : '',
             \\    uiUrl ? `UI: ${uiUrl}` : '',
+            \\    pubUrl ? `Blocked: ${pubUrl}/blocked` : '',
             \\    pubUrl ? `Resolve: ${pubUrl}/resolve?browser=${encodeURIComponent(bName)}` : '',
             \\    pubUrl ? `Rotate: ${pubUrl}/rotate?browser=${encodeURIComponent(bName)}&restart=true` : ''
             \\  ].filter(Boolean);
-            \\  const bodyText = lines.join('\\n');
+            \\  const bodyText = lines.join('\n');
             \\
             \\  const gUrl = env('GOTIFY_URL');
             \\  const gToken = env('GOTIFY_TOKEN');
@@ -1000,7 +1225,7 @@ pub const ScriptEngine = struct {
             \\  if (tgToken && tgChat && tgEnabled !== 'false') {
             \\    const payload = {
             \\      chat_id: tgChat,
-            \\      text: `[cdp-sup] ${hostLabel} - ${kind} challenge\\n${bodyText}`,
+            \\      text: `[cdp-sup] ${hostLabel} - ${kind} challenge\n${bodyText}`,
             \\      disable_web_page_preview: true
             \\    };
             \\    const tgThread = env('TELEGRAM_THREAD_ID');
@@ -1047,6 +1272,26 @@ pub const ScriptEngine = struct {
             \\      win32: [winLocalApp + '\\Chromium\\Application\\chrome.exe', winProgFiles + '\\Chromium\\Application\\chrome.exe'],
             \\      darwin: ['/Applications/Chromium.app/Contents/MacOS/Chromium'],
             \\      linux: ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium']
+            \\    },
+            \\    vivaldi: {
+            \\      win32: [winLocalApp + '\\Vivaldi\\Application\\vivaldi.exe', winProgFiles + '\\Vivaldi\\Application\\vivaldi.exe'],
+            \\      darwin: ['/Applications/Vivaldi.app/Contents/MacOS/Vivaldi'],
+            \\      linux: ['/usr/bin/vivaldi', '/usr/bin/vivaldi-stable']
+            \\    },
+            \\    opera: {
+            \\      win32: [winLocalApp + '\\Programs\\Opera\\launcher.exe', winLocalApp + '\\Programs\\Opera GX\\launcher.exe', winProgFiles + '\\Opera\\launcher.exe'],
+            \\      darwin: ['/Applications/Opera.app/Contents/MacOS/Opera', '/Applications/Opera GX.app/Contents/MacOS/Opera'],
+            \\      linux: ['/usr/bin/opera']
+            \\    },
+            \\    arc: {
+            \\      win32: [winLocalApp + '\\Arc\\Arc.exe', winLocalApp + '\\Programs\\Arc\\Arc.exe'],
+            \\      darwin: ['/Applications/Arc.app/Contents/MacOS/Arc'],
+            \\      linux: []
+            \\    },
+            \\    thorium: {
+            \\      win32: [winLocalApp + '\\Thorium\\Application\\thorium.exe', winProgFiles + '\\Thorium\\Application\\thorium.exe'],
+            \\      darwin: ['/Applications/Thorium.app/Contents/MacOS/Thorium'],
+            \\      linux: ['/usr/bin/thorium-browser', '/usr/bin/thorium']
             \\    }
             \\  };
             \\  const candidates = (registry[target] && registry[target][platform]) || [];
@@ -1054,6 +1299,154 @@ pub const ScriptEngine = struct {
             \\    if (fs.existsSync(candidates[i])) return candidates[i];
             \\  }
             \\  return null;
+            \\};
+            \\globalThis.discoverBrowsers = function() {
+            \\  const supported = ['chrome', 'edge', 'brave', 'chromium', 'vivaldi', 'opera', 'arc', 'thorium'];
+            \\  const discovered = [];
+            \\  for (let i = 0; i < supported.length; i++) {
+            \\    const name = supported[i];
+            \\    const exe = findBrowser(name);
+            \\    if (exe) {
+            \\      discovered.push({
+            \\        name: name,
+            \\        target_port: 0,
+            \\        executable: exe,
+            \\        user_data_dir: `./data/${name}`,
+            \\        flags: ['--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check'],
+            \\        enabled: true
+            \\      });
+            \\    }
+            \\  }
+            \\  if (discovered.length === 0) {
+            \\    discovered.push({
+            \\      name: 'chrome',
+            \\      target_port: 0,
+            \\      executable: 'auto',
+            \\      user_data_dir: './data/chrome',
+            \\      flags: ['--no-first-run', '--no-default-browser-check'],
+            \\      enabled: true
+            \\    });
+            \\  }
+            \\  return discovered;
+            \\};
+            \\globalThis.__configure_chain = [];
+            \\globalThis.__test_chain = [];
+            \\globalThis.__captureHooks = function() {
+            \\  if (typeof globalThis.configure === 'function') {
+            \\    globalThis.__configure_chain.push(globalThis.configure);
+            \\    globalThis.configure = undefined;
+            \\  }
+            \\  if (typeof globalThis.test === 'function') {
+            \\    globalThis.__test_chain.push(globalThis.test);
+            \\    globalThis.test = undefined;
+            \\  }
+            \\};
+            \\globalThis.__enrichBrowsers = function(list) {
+            \\  return list.map(function(b) {
+            \\    const name = (b && b.name) ? String(b.name) : '';
+            \\    const exe = (b && b.executable && b.executable !== 'auto') ? b.executable : (name ? findBrowser(name) : null);
+            \\    return {
+            \\      name: name,
+            \\      target_port: (b && typeof b.target_port === 'number') ? b.target_port : 0,
+            \\      executable: exe || 'auto',
+            \\      user_data_dir: (b && b.user_data_dir) ? String(b.user_data_dir) : (name ? `./data/${name}` : ''),
+            \\      flags: (b && Array.isArray(b.flags)) ? b.flags : ['--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check'],
+            \\      enabled: (!b || b.enabled !== false)
+            \\    };
+            \\  });
+            \\};
+            \\globalThis.__defaultSupervisor = function() {
+            \\  return {
+            \\    bind_address: '0.0.0.0',
+            \\    lan_ip: '0.0.0.0',
+            \\    status_port: 9220,
+            \\    base_port: 9222,
+            \\    log_file: '',
+            \\    watchdog: {
+            \\      enabled: true,
+            \\      interval_seconds: 5,
+            \\      auto_restart: true,
+            \\      max_consecutive_failures: 3,
+            \\      cooldown_seconds: 60,
+            \\      lazy: true,
+            \\      idle_timeout_seconds: 300
+            \\    },
+            \\    reaper: {
+            \\      enabled: true,
+            \\      interval_seconds: 30,
+            \\      keep_minimum_tabs: 1,
+            \\      blank_tab_grace_seconds: 30,
+            \\      orphan_tab_grace_seconds: 60
+            \\    }
+            \\  };
+            \\};
+            \\globalThis.__mergeConfig = function(base, patch) {
+            \\  if (!patch || typeof patch !== 'object') return base;
+            \\  const out = {
+            \\    bind_address: base.bind_address,
+            \\    lan_ip: base.lan_ip,
+            \\    status_port: base.status_port,
+            \\    base_port: base.base_port,
+            \\    log_file: base.log_file,
+            \\    watchdog: Object.assign({}, base.watchdog),
+            \\    reaper: Object.assign({}, base.reaper),
+            \\    browsers: base.browsers
+            \\  };
+            \\  if (typeof patch.bind_address === 'string' && patch.bind_address.length > 0) {
+            \\    out.bind_address = patch.bind_address;
+            \\    if (typeof patch.lan_ip !== 'string') {
+            \\      out.lan_ip = patch.bind_address;
+            \\    }
+            \\  }
+            \\  if (typeof patch.lan_ip === 'string' && patch.lan_ip.length > 0) {
+            \\    out.lan_ip = patch.lan_ip;
+            \\  }
+            \\  if (typeof patch.status_port === 'number') out.status_port = patch.status_port;
+            \\  if (typeof patch.base_port === 'number') out.base_port = patch.base_port;
+            \\  if (typeof patch.log_file === 'string') out.log_file = patch.log_file;
+            \\  if (patch.watchdog && typeof patch.watchdog === 'object') {
+            \\    Object.assign(out.watchdog, patch.watchdog);
+            \\  }
+            \\  if (patch.reaper && typeof patch.reaper === 'object') {
+            \\    Object.assign(out.reaper, patch.reaper);
+            \\  }
+            \\  if (Array.isArray(patch.browsers)) {
+            \\    out.browsers = globalThis.__enrichBrowsers(patch.browsers);
+            \\  }
+            \\  return out;
+            \\};
+            \\globalThis.__runConfigure = function(defaults) {
+            \\  let acc = globalThis.__mergeConfig(globalThis.__defaultSupervisor(), defaults || {});
+            \\  if (globalThis.configure === globalThis.__composed_configure) {
+            \\    for (let i = 0; i < globalThis.__configure_chain.length; i++) {
+            \\      const res = globalThis.__configure_chain[i](acc);
+            \\      if (res && typeof res === 'object') {
+            \\        acc = globalThis.__mergeConfig(acc, res);
+            \\      }
+            \\    }
+            \\  } else if (typeof globalThis.configure === 'function') {
+            \\    const res = globalThis.configure(acc);
+            \\    if (res && typeof res === 'object') {
+            \\      acc = globalThis.__mergeConfig(acc, res);
+            \\    }
+            \\  }
+            \\  if (!Array.isArray(acc.browsers)) {
+            \\    acc.browsers = globalThis.discoverBrowsers();
+            \\  }
+            \\  return acc;
+            \\};
+            \\globalThis.__finalizeHooks = function() {
+            \\  globalThis.__composed_configure = function(defaults) {
+            \\    return globalThis.__runConfigure(defaults);
+            \\  };
+            \\  globalThis.configure = globalThis.__composed_configure;
+            \\  if (globalThis.__test_chain.length > 0) {
+            \\    globalThis.test = function(assert) {
+            \\      for (let i = 0; i < globalThis.__test_chain.length; i++) {
+            \\        globalThis.__test_chain[i](assert);
+            \\      }
+            \\    };
+            \\  }
             \\};
         ;
         const p_val = qjs.JS_Eval(self.ctx, prelude.ptr, prelude.len, "<prelude>", qjs.JS_EVAL_TYPE_GLOBAL);
@@ -1064,7 +1457,7 @@ pub const ScriptEngine = struct {
             const str = qjs.JS_ToCString(self.ctx, ex);
             if (str) |s| {
                 defer qjs.JS_FreeCString(self.ctx, s);
-                std.debug.print("[PRELUDE ERROR] {s}\n", .{std.mem.span(s)});
+                std.log.warn("[PRELUDE ERROR] {s}", .{std.mem.span(s)});
             }
         }
     }
@@ -1073,7 +1466,11 @@ pub const ScriptEngine = struct {
         self.lockJs();
         defer self.mutex.unlock();
 
-        const val = qjs.JS_Eval(self.ctx, code.ptr, code.len, "<evalRaw>", qjs.JS_EVAL_TYPE_GLOBAL);
+        const z_code = self.allocator.allocSentinel(u8, code.len, 0) catch return false;
+        defer self.allocator.free(z_code);
+        @memcpy(z_code, code);
+
+        const val = qjs.JS_Eval(self.ctx, z_code.ptr, code.len, "<evalRaw>", qjs.JS_EVAL_TYPE_GLOBAL);
         defer qjs.JS_FreeValue(self.ctx, val);
 
         if (qjs.JS_IsException(val)) {
@@ -1084,8 +1481,12 @@ pub const ScriptEngine = struct {
         return qjs.JS_ToBool(self.ctx, val) != 0;
     }
 
-    fn evalScript(self: *ScriptEngine, code: []const u8) !void {
-        const val = qjs.JS_Eval(self.ctx, code.ptr, code.len, "<config>", qjs.JS_EVAL_TYPE_GLOBAL);
+    fn evalScriptNamed(self: *ScriptEngine, code: []const u8, filename: []const u8) !void {
+        const z_name = try self.allocator.allocSentinel(u8, filename.len, 0);
+        defer self.allocator.free(z_name);
+        @memcpy(z_name, filename);
+
+        const val = qjs.JS_Eval(self.ctx, code.ptr, code.len, z_name.ptr, qjs.JS_EVAL_TYPE_GLOBAL);
         defer qjs.JS_FreeValue(self.ctx, val);
 
         if (qjs.JS_IsException(val)) {
@@ -1098,7 +1499,7 @@ pub const ScriptEngine = struct {
                 defer qjs.JS_FreeValue(self.ctx, line_val);
                 var line_num: i32 = 0;
                 _ = qjs.JS_ToInt32(self.ctx, &line_num, line_val);
-                std.debug.print("[CONFIG ERROR] Line {d}: Syntax or runtime error in configuration: {s}\n", .{ line_num, std.mem.span(s) });
+                std.log.warn("[CONFIG ERROR] {s}:{d}: Syntax or runtime error in configuration: {s}", .{ filename, line_num, std.mem.span(s) });
             }
             return error.ScriptEvalFailed;
         }
@@ -1118,13 +1519,13 @@ pub const ScriptEngine = struct {
                 const stack_str = qjs.JS_ToCString(ctx, stack_val);
                 if (stack_str) |stk| {
                     defer qjs.JS_FreeCString(ctx, stk);
-                    std.debug.print("[SCRIPT ERROR] {s}: {s}\n{s}\n", .{ prefix, std.mem.span(s), std.mem.span(stk) });
+                    std.log.warn("[SCRIPT ERROR] {s}: {s}\n{s}", .{ prefix, std.mem.span(s), std.mem.span(stk) });
                     return;
                 }
             }
-            std.debug.print("[SCRIPT ERROR] {s}: {s}\n", .{ prefix, std.mem.span(s) });
+            std.log.warn("[SCRIPT ERROR] {s}: {s}", .{ prefix, std.mem.span(s) });
         } else {
-            std.debug.print("[SCRIPT ERROR] {s}\n", .{prefix});
+            std.log.warn("[SCRIPT ERROR] {s}", .{prefix});
         }
     }
 
@@ -1219,8 +1620,11 @@ pub const ScriptEngine = struct {
             const c_str = qjs.JS_ToCString(self.ctx, result);
             if (c_str) |c| {
                 defer qjs.JS_FreeCString(self.ctx, c);
-                if (std.mem.eql(u8, std.mem.span(c), "round_robin")) {
+                const strat = std.mem.span(c);
+                if (std.mem.eql(u8, strat, "round_robin")) {
                     return .{ .strategy = "round_robin" };
+                } else if (std.mem.eql(u8, strat, "first_healthy")) {
+                    return .{ .strategy = "first_healthy" };
                 }
             }
         }
@@ -1229,7 +1633,7 @@ pub const ScriptEngine = struct {
     }
 
     pub fn evalChallenge(self: *ScriptEngine, browser_name: []const u8, title: []const u8, url: []const u8, challenge: []const u8) ChallengeAction {
-        return self.evalChallengeDetailed(browser_name, 0, "", title, url, challenge);
+        return self.evalChallengeWithBrowsers(browser_name, 0, "", title, url, challenge, &.{});
     }
 
     pub fn evalChallengeDetailed(
@@ -1240,6 +1644,19 @@ pub const ScriptEngine = struct {
         title: []const u8,
         url: []const u8,
         challenge: []const u8,
+    ) ChallengeAction {
+        return self.evalChallengeWithBrowsers(browser_name, target_port, tab_id, title, url, challenge, &.{});
+    }
+
+    pub fn evalChallengeWithBrowsers(
+        self: *ScriptEngine,
+        browser_name: []const u8,
+        target_port: u16,
+        tab_id: []const u8,
+        title: []const u8,
+        url: []const u8,
+        challenge: []const u8,
+        browsers: []const BrowserMetric,
     ) ChallengeAction {
         self.lockJs();
         defer self.mutex.unlock();
@@ -1266,6 +1683,20 @@ pub const ScriptEngine = struct {
         _ = qjs.JS_SetPropertyStr(self.ctx, tab_obj, "title", qjs.JS_NewStringLen(self.ctx, title.ptr, title.len));
         _ = qjs.JS_SetPropertyStr(self.ctx, tab_obj, "url", qjs.JS_NewStringLen(self.ctx, url.ptr, url.len));
         _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "tab", tab_obj);
+
+        const browsers_arr = qjs.JS_NewArray(self.ctx);
+        for (browsers, 0..) |bm, i| {
+            const bm_obj = qjs.JS_NewObject(self.ctx);
+            _ = qjs.JS_SetPropertyStr(self.ctx, bm_obj, "name", qjs.JS_NewStringLen(self.ctx, bm.name.ptr, bm.name.len));
+            _ = qjs.JS_SetPropertyStr(self.ctx, bm_obj, "target_port", qjs.JS_NewInt32(self.ctx, bm.target_port));
+            _ = qjs.JS_SetPropertyStr(self.ctx, bm_obj, "is_healthy", qjs.JS_NewBool(self.ctx, if (bm.is_healthy) 1 else 0));
+            _ = qjs.JS_SetPropertyStr(self.ctx, bm_obj, "tab_count", qjs.JS_NewInt32(self.ctx, @intCast(bm.tab_count)));
+            _ = qjs.JS_SetPropertyStr(self.ctx, bm_obj, "last_active_time", qjs.JS_NewInt64(self.ctx, bm.last_active_time));
+            _ = qjs.JS_SetPropertyStr(self.ctx, bm_obj, "request_count", qjs.JS_NewInt64(self.ctx, @intCast(bm.request_count)));
+            _ = qjs.JS_SetPropertyStr(self.ctx, bm_obj, "error_count", qjs.JS_NewInt64(self.ctx, @intCast(bm.error_count)));
+            _ = qjs.JS_SetPropertyUint32(self.ctx, browsers_arr, @intCast(i), bm_obj);
+        }
+        _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "browsers", browsers_arr);
 
         _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "challenge", qjs.JS_NewStringLen(self.ctx, challenge.ptr, challenge.len));
         _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "dry_run", qjs.JS_NewBool(self.ctx, if (dry_run_fetch.load(.acquire)) 1 else 0));
@@ -1465,16 +1896,156 @@ pub const ScriptEngine = struct {
         }
     };
 
-    pub fn evalConfigureBrowsers(
+    pub const ConfigureResult = struct {
+        bind_address: ?[]const u8 = null,
+        lan_ip: ?[]const u8 = null,
+        status_port: u16 = 9220,
+        base_port: u16 = 9222,
+        log_file: ?[]const u8 = null,
+        watchdog: config.WatchdogConfig = .{},
+        reaper: config.ReaperConfig = .{},
+        browsers: []DiscoveredBrowser = &.{},
+
+        pub fn deinit(self: *ConfigureResult, allocator: std.mem.Allocator) void {
+            if (self.bind_address) |s| allocator.free(s);
+            if (self.lan_ip) |s| allocator.free(s);
+            if (self.log_file) |s| allocator.free(s);
+            for (self.browsers) |*b| b.deinit(allocator);
+            if (self.browsers.len > 0) allocator.free(self.browsers);
+        }
+    };
+
+    fn readOptionalPort(ctx: *qjs.JSContext, obj: qjs.JSValue, prop: [*:0]const u8, fallback: u16) u16 {
+        const v = qjs.JS_GetPropertyStr(ctx, obj, prop);
+        defer qjs.JS_FreeValue(ctx, v);
+        if (qjs.JS_IsUndefined(v) or qjs.JS_IsNull(v)) return fallback;
+        var p: i32 = 0;
+        if (qjs.JS_ToInt32(ctx, &p, v) == 0 and p > 0 and p <= 65535) {
+            return @intCast(p);
+        }
+        return 0;
+    }
+
+    fn readOptionalU32(ctx: *qjs.JSContext, obj: qjs.JSValue, prop: [*:0]const u8, fallback: u32) u32 {
+        const v = qjs.JS_GetPropertyStr(ctx, obj, prop);
+        defer qjs.JS_FreeValue(ctx, v);
+        if (qjs.JS_IsUndefined(v) or qjs.JS_IsNull(v)) return fallback;
+        var n: i32 = 0;
+        if (qjs.JS_ToInt32(ctx, &n, v) == 0 and n >= 0) {
+            return @intCast(n);
+        }
+        return 0;
+    }
+
+    fn readOptionalBool(ctx: *qjs.JSContext, obj: qjs.JSValue, prop: [*:0]const u8, fallback: bool) bool {
+        const v = qjs.JS_GetPropertyStr(ctx, obj, prop);
+        defer qjs.JS_FreeValue(ctx, v);
+        if (qjs.JS_IsUndefined(v) or qjs.JS_IsNull(v)) return fallback;
+        return qjs.JS_ToBool(ctx, v) != 0;
+    }
+
+    fn readOptionalStringAlloc(ctx: *qjs.JSContext, allocator: std.mem.Allocator, obj: qjs.JSValue, prop: [*:0]const u8) !?[]const u8 {
+        const v = qjs.JS_GetPropertyStr(ctx, obj, prop);
+        defer qjs.JS_FreeValue(ctx, v);
+        if (!qjs.JS_IsString(v)) return null;
+        if (qjs.JS_ToCString(ctx, v)) |s| {
+            defer qjs.JS_FreeCString(ctx, s);
+            return try allocator.dupe(u8, std.mem.span(s));
+        }
+        return null;
+    }
+
+    pub fn evalConfigure(
         self: *ScriptEngine,
         allocator: std.mem.Allocator,
-        configured: []const config.BrowserConfig,
-        base_port: u16,
-        bind_address: []const u8,
-        lan_ip: []const u8,
-    ) ![]DiscoveredBrowser {
+        defaults: config.Config,
+    ) !ConfigureResult {
         self.lockJs();
         defer self.mutex.unlock();
+
+        var res = ConfigureResult{
+            .status_port = defaults.status_port,
+            .base_port = defaults.base_port,
+            .watchdog = defaults.watchdog,
+            .reaper = defaults.reaper,
+        };
+        errdefer res.deinit(allocator);
+
+        const global = qjs.JS_GetGlobalObject(self.ctx);
+        defer qjs.JS_FreeValue(self.ctx, global);
+
+        const run_fn = qjs.JS_GetPropertyStr(self.ctx, global, "__runConfigure");
+        defer qjs.JS_FreeValue(self.ctx, run_fn);
+        if (qjs.JS_IsFunction(self.ctx, run_fn) == 0) {
+            return res;
+        }
+
+        const def_obj = qjs.JS_NewObject(self.ctx);
+        _ = qjs.JS_SetPropertyStr(self.ctx, def_obj, "bind_address", qjs.JS_NewStringLen(self.ctx, defaults.bind_address.ptr, defaults.bind_address.len));
+        _ = qjs.JS_SetPropertyStr(self.ctx, def_obj, "lan_ip", qjs.JS_NewStringLen(self.ctx, defaults.lan_ip.ptr, defaults.lan_ip.len));
+        _ = qjs.JS_SetPropertyStr(self.ctx, def_obj, "status_port", qjs.JS_NewInt32(self.ctx, defaults.status_port));
+        _ = qjs.JS_SetPropertyStr(self.ctx, def_obj, "base_port", qjs.JS_NewInt32(self.ctx, defaults.base_port));
+        _ = qjs.JS_SetPropertyStr(self.ctx, def_obj, "log_file", qjs.JS_NewStringLen(self.ctx, defaults.log_file.ptr, defaults.log_file.len));
+
+        const wd_obj = qjs.JS_NewObject(self.ctx);
+        _ = qjs.JS_SetPropertyStr(self.ctx, wd_obj, "enabled", qjs.JS_NewBool(self.ctx, if (defaults.watchdog.enabled) 1 else 0));
+        _ = qjs.JS_SetPropertyStr(self.ctx, wd_obj, "interval_seconds", qjs.JS_NewInt32(self.ctx, @intCast(defaults.watchdog.interval_seconds)));
+        _ = qjs.JS_SetPropertyStr(self.ctx, wd_obj, "auto_restart", qjs.JS_NewBool(self.ctx, if (defaults.watchdog.auto_restart) 1 else 0));
+        _ = qjs.JS_SetPropertyStr(self.ctx, wd_obj, "max_consecutive_failures", qjs.JS_NewInt32(self.ctx, @intCast(defaults.watchdog.max_consecutive_failures)));
+        _ = qjs.JS_SetPropertyStr(self.ctx, wd_obj, "cooldown_seconds", qjs.JS_NewInt32(self.ctx, @intCast(defaults.watchdog.cooldown_seconds)));
+        _ = qjs.JS_SetPropertyStr(self.ctx, wd_obj, "lazy", qjs.JS_NewBool(self.ctx, if (defaults.watchdog.lazy) 1 else 0));
+        _ = qjs.JS_SetPropertyStr(self.ctx, wd_obj, "idle_timeout_seconds", qjs.JS_NewInt32(self.ctx, @intCast(defaults.watchdog.idle_timeout_seconds)));
+        _ = qjs.JS_SetPropertyStr(self.ctx, def_obj, "watchdog", wd_obj);
+
+        const rp_obj = qjs.JS_NewObject(self.ctx);
+        _ = qjs.JS_SetPropertyStr(self.ctx, rp_obj, "enabled", qjs.JS_NewBool(self.ctx, if (defaults.reaper.enabled) 1 else 0));
+        _ = qjs.JS_SetPropertyStr(self.ctx, rp_obj, "interval_seconds", qjs.JS_NewInt32(self.ctx, @intCast(defaults.reaper.interval_seconds)));
+        _ = qjs.JS_SetPropertyStr(self.ctx, rp_obj, "keep_minimum_tabs", qjs.JS_NewInt32(self.ctx, @intCast(defaults.reaper.keep_minimum_tabs)));
+        _ = qjs.JS_SetPropertyStr(self.ctx, rp_obj, "blank_tab_grace_seconds", qjs.JS_NewInt32(self.ctx, @intCast(defaults.reaper.blank_tab_grace_seconds)));
+        _ = qjs.JS_SetPropertyStr(self.ctx, rp_obj, "orphan_tab_grace_seconds", qjs.JS_NewInt32(self.ctx, @intCast(defaults.reaper.orphan_tab_grace_seconds)));
+        _ = qjs.JS_SetPropertyStr(self.ctx, def_obj, "reaper", rp_obj);
+
+        var args = [_]qjs.JSValue{def_obj};
+        const result = qjs.JS_Call(self.ctx, run_fn, global, 1, &args);
+        defer qjs.JS_FreeValue(self.ctx, result);
+        defer qjs.JS_FreeValue(self.ctx, def_obj);
+
+        if (qjs.JS_IsException(result)) {
+            logJsException(self.ctx, "Exception in configure(cfg)");
+            return error.ConfigureHookFailed;
+        }
+
+        if (!qjs.JS_IsObject(result)) {
+            return res;
+        }
+
+        res.bind_address = try readOptionalStringAlloc(self.ctx, allocator, result, "bind_address");
+        res.lan_ip = try readOptionalStringAlloc(self.ctx, allocator, result, "lan_ip");
+        res.log_file = try readOptionalStringAlloc(self.ctx, allocator, result, "log_file");
+        res.status_port = readOptionalPort(self.ctx, result, "status_port", defaults.status_port);
+        res.base_port = readOptionalPort(self.ctx, result, "base_port", defaults.base_port);
+
+        const wd_res = qjs.JS_GetPropertyStr(self.ctx, result, "watchdog");
+        defer qjs.JS_FreeValue(self.ctx, wd_res);
+        if (qjs.JS_IsObject(wd_res)) {
+            res.watchdog.enabled = readOptionalBool(self.ctx, wd_res, "enabled", defaults.watchdog.enabled);
+            res.watchdog.interval_seconds = readOptionalU32(self.ctx, wd_res, "interval_seconds", defaults.watchdog.interval_seconds);
+            res.watchdog.auto_restart = readOptionalBool(self.ctx, wd_res, "auto_restart", defaults.watchdog.auto_restart);
+            res.watchdog.max_consecutive_failures = readOptionalU32(self.ctx, wd_res, "max_consecutive_failures", defaults.watchdog.max_consecutive_failures);
+            res.watchdog.cooldown_seconds = readOptionalU32(self.ctx, wd_res, "cooldown_seconds", defaults.watchdog.cooldown_seconds);
+            res.watchdog.lazy = readOptionalBool(self.ctx, wd_res, "lazy", defaults.watchdog.lazy);
+            res.watchdog.idle_timeout_seconds = readOptionalU32(self.ctx, wd_res, "idle_timeout_seconds", defaults.watchdog.idle_timeout_seconds);
+        }
+
+        const rp_res = qjs.JS_GetPropertyStr(self.ctx, result, "reaper");
+        defer qjs.JS_FreeValue(self.ctx, rp_res);
+        if (qjs.JS_IsObject(rp_res)) {
+            res.reaper.enabled = readOptionalBool(self.ctx, rp_res, "enabled", defaults.reaper.enabled);
+            res.reaper.interval_seconds = readOptionalU32(self.ctx, rp_res, "interval_seconds", defaults.reaper.interval_seconds);
+            res.reaper.keep_minimum_tabs = @intCast(readOptionalU32(self.ctx, rp_res, "keep_minimum_tabs", @intCast(defaults.reaper.keep_minimum_tabs)));
+            res.reaper.blank_tab_grace_seconds = readOptionalU32(self.ctx, rp_res, "blank_tab_grace_seconds", defaults.reaper.blank_tab_grace_seconds);
+            res.reaper.orphan_tab_grace_seconds = readOptionalU32(self.ctx, rp_res, "orphan_tab_grace_seconds", defaults.reaper.orphan_tab_grace_seconds);
+        }
 
         var out = std.ArrayList(DiscoveredBrowser).empty;
         errdefer {
@@ -1482,135 +2053,106 @@ pub const ScriptEngine = struct {
             out.deinit(allocator);
         }
 
-        const global = qjs.JS_GetGlobalObject(self.ctx);
-        defer qjs.JS_FreeValue(self.ctx, global);
-
-        const fn_val = qjs.JS_GetPropertyStr(self.ctx, global, "configure_browsers");
-        defer qjs.JS_FreeValue(self.ctx, fn_val);
-
-        if (qjs.JS_IsFunction(self.ctx, fn_val) == 0) {
-            for (configured) |b| {
-                try out.append(allocator, .{
-                    .name = try allocator.dupe(u8, b.name),
-                    .target_port = b.target_port,
-                    .executable = try allocator.dupe(u8, b.executable),
-                    .user_data_dir = try allocator.dupe(u8, b.user_data_dir),
-                    .flags = &.{},
-                    .enabled = b.enabled,
-                });
-            }
-            return try out.toOwnedSlice(allocator);
-        }
-
-        const conf_arr = qjs.JS_NewArray(self.ctx);
-        for (configured, 0..) |b, i| {
-            const b_obj = qjs.JS_NewObject(self.ctx);
-            _ = qjs.JS_SetPropertyStr(self.ctx, b_obj, "name", qjs.JS_NewStringLen(self.ctx, b.name.ptr, b.name.len));
-            _ = qjs.JS_SetPropertyStr(self.ctx, b_obj, "target_port", qjs.JS_NewInt32(self.ctx, b.target_port));
-            _ = qjs.JS_SetPropertyStr(self.ctx, b_obj, "executable", qjs.JS_NewStringLen(self.ctx, b.executable.ptr, b.executable.len));
-            _ = qjs.JS_SetPropertyStr(self.ctx, b_obj, "user_data_dir", qjs.JS_NewStringLen(self.ctx, b.user_data_dir.ptr, b.user_data_dir.len));
-            _ = qjs.JS_SetPropertyStr(self.ctx, b_obj, "enabled", qjs.JS_NewBool(self.ctx, if (b.enabled) 1 else 0));
-            _ = qjs.JS_SetPropertyUint32(self.ctx, conf_arr, @intCast(i), b_obj);
-        }
-
-        const ctx_obj = qjs.JS_NewObject(self.ctx);
-        _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "base_port", qjs.JS_NewInt32(self.ctx, base_port));
-        _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "bind_address", qjs.JS_NewStringLen(self.ctx, bind_address.ptr, bind_address.len));
-        _ = qjs.JS_SetPropertyStr(self.ctx, ctx_obj, "lan_ip", qjs.JS_NewStringLen(self.ctx, lan_ip.ptr, lan_ip.len));
-
-        var args = [_]qjs.JSValue{ conf_arr, ctx_obj };
-        const result = qjs.JS_Call(self.ctx, fn_val, global, 2, &args);
-        defer qjs.JS_FreeValue(self.ctx, result);
-        defer qjs.JS_FreeValue(self.ctx, conf_arr);
-        defer qjs.JS_FreeValue(self.ctx, ctx_obj);
-
-        if (qjs.JS_IsException(result)) {
-            logJsException(self.ctx, "Exception in configure_browsers(configured, ctx)");
-            return try out.toOwnedSlice(allocator);
-        }
-
-        if (qjs.JS_IsArray(self.ctx, result) != 0) {
-            const len_val = qjs.JS_GetPropertyStr(self.ctx, result, "length");
+        const browsers_val = qjs.JS_GetPropertyStr(self.ctx, result, "browsers");
+        defer qjs.JS_FreeValue(self.ctx, browsers_val);
+        if (qjs.JS_IsArray(self.ctx, browsers_val) != 0) {
+            const len_val = qjs.JS_GetPropertyStr(self.ctx, browsers_val, "length");
             defer qjs.JS_FreeValue(self.ctx, len_val);
             var len: i32 = 0;
             _ = qjs.JS_ToInt32(self.ctx, &len, len_val);
 
             var i: i32 = 0;
             while (i < len) : (i += 1) {
-                const item = qjs.JS_GetPropertyUint32(self.ctx, result, @intCast(i));
+                const item = qjs.JS_GetPropertyUint32(self.ctx, browsers_val, @intCast(i));
                 defer qjs.JS_FreeValue(self.ctx, item);
+                if (!qjs.JS_IsObject(item)) continue;
 
-                if (qjs.JS_IsObject(item)) {
-                    var b_name: []const u8 = "browser";
-                    var b_exe: []const u8 = "auto";
-                    var b_dir: []const u8 = "";
-                    var b_port: u16 = 0;
-                    var b_enabled: bool = true;
+                var b_name: []const u8 = "";
+                var b_exe: []const u8 = "";
+                var b_dir: []const u8 = "";
+                var b_port: u16 = 0;
+                var b_enabled: bool = true;
 
-                    const name_val = qjs.JS_GetPropertyStr(self.ctx, item, "name");
-                    defer qjs.JS_FreeValue(self.ctx, name_val);
+                const name_val = qjs.JS_GetPropertyStr(self.ctx, item, "name");
+                defer qjs.JS_FreeValue(self.ctx, name_val);
+                if (!qjs.JS_IsUndefined(name_val) and !qjs.JS_IsNull(name_val)) {
                     if (qjs.JS_ToCString(self.ctx, name_val)) |s| {
                         defer qjs.JS_FreeCString(self.ctx, s);
                         b_name = try allocator.dupe(u8, std.mem.span(s));
                     } else {
-                        b_name = try allocator.dupe(u8, "browser");
+                        b_name = try allocator.dupe(u8, "");
                     }
-                    errdefer allocator.free(b_name);
+                } else {
+                    b_name = try allocator.dupe(u8, "");
+                }
+                errdefer allocator.free(b_name);
 
-                    const exe_val = qjs.JS_GetPropertyStr(self.ctx, item, "executable");
-                    defer qjs.JS_FreeValue(self.ctx, exe_val);
+                const exe_val = qjs.JS_GetPropertyStr(self.ctx, item, "executable");
+                defer qjs.JS_FreeValue(self.ctx, exe_val);
+                if (!qjs.JS_IsUndefined(exe_val) and !qjs.JS_IsNull(exe_val)) {
                     if (qjs.JS_ToCString(self.ctx, exe_val)) |s| {
                         defer qjs.JS_FreeCString(self.ctx, s);
                         b_exe = try allocator.dupe(u8, std.mem.span(s));
                     } else {
                         b_exe = try allocator.dupe(u8, "auto");
                     }
-                    errdefer allocator.free(b_exe);
+                } else {
+                    b_exe = try allocator.dupe(u8, "auto");
+                }
+                errdefer allocator.free(b_exe);
 
-                    const dir_val = qjs.JS_GetPropertyStr(self.ctx, item, "user_data_dir");
-                    defer qjs.JS_FreeValue(self.ctx, dir_val);
+                const dir_val = qjs.JS_GetPropertyStr(self.ctx, item, "user_data_dir");
+                defer qjs.JS_FreeValue(self.ctx, dir_val);
+                if (!qjs.JS_IsUndefined(dir_val) and !qjs.JS_IsNull(dir_val)) {
                     if (qjs.JS_ToCString(self.ctx, dir_val)) |s| {
                         defer qjs.JS_FreeCString(self.ctx, s);
                         b_dir = try allocator.dupe(u8, std.mem.span(s));
                     } else {
                         b_dir = try allocator.dupe(u8, "");
                     }
-                    errdefer allocator.free(b_dir);
-
-                    const port_val = qjs.JS_GetPropertyStr(self.ctx, item, "target_port");
-                    defer qjs.JS_FreeValue(self.ctx, port_val);
-                    var p_int: i32 = 0;
-                    _ = qjs.JS_ToInt32(self.ctx, &p_int, port_val);
-                    if (p_int > 0 and p_int <= 65535) {
-                        b_port = @intCast(p_int);
-                    }
-
-                    const en_val = qjs.JS_GetPropertyStr(self.ctx, item, "enabled");
-                    defer qjs.JS_FreeValue(self.ctx, en_val);
-                    if (!qjs.JS_IsUndefined(en_val)) {
-                        b_enabled = (qjs.JS_ToBool(self.ctx, en_val) != 0);
-                    }
-
-                    var flags_list = std.ArrayList([]const u8).empty;
-                    const flags_val = qjs.JS_GetPropertyStr(self.ctx, item, "flags");
-                    defer qjs.JS_FreeValue(self.ctx, flags_val);
-                    if (qjs.JS_IsArray(self.ctx, flags_val) != 0) {
-                        try parseFlagsArray(self.ctx, allocator, flags_val, &flags_list);
-                    }
-
-                    try out.append(allocator, .{
-                        .name = b_name,
-                        .target_port = b_port,
-                        .executable = b_exe,
-                        .user_data_dir = b_dir,
-                        .flags = try flags_list.toOwnedSlice(allocator),
-                        .enabled = b_enabled,
-                    });
+                } else {
+                    b_dir = try allocator.dupe(u8, "");
                 }
+                errdefer allocator.free(b_dir);
+
+                const port_val = qjs.JS_GetPropertyStr(self.ctx, item, "target_port");
+                defer qjs.JS_FreeValue(self.ctx, port_val);
+                var p_int: i32 = 0;
+                _ = qjs.JS_ToInt32(self.ctx, &p_int, port_val);
+                if (p_int > 0 and p_int <= 65535) {
+                    b_port = @intCast(p_int);
+                }
+
+                const en_val = qjs.JS_GetPropertyStr(self.ctx, item, "enabled");
+                defer qjs.JS_FreeValue(self.ctx, en_val);
+                if (!qjs.JS_IsUndefined(en_val)) {
+                    b_enabled = (qjs.JS_ToBool(self.ctx, en_val) != 0);
+                }
+
+                var flags_list = std.ArrayList([]const u8).empty;
+                errdefer {
+                    for (flags_list.items) |fl| allocator.free(fl);
+                    flags_list.deinit(allocator);
+                }
+                const flags_val = qjs.JS_GetPropertyStr(self.ctx, item, "flags");
+                defer qjs.JS_FreeValue(self.ctx, flags_val);
+                if (qjs.JS_IsArray(self.ctx, flags_val) != 0) {
+                    try parseFlagsArray(self.ctx, allocator, flags_val, &flags_list);
+                }
+
+                try out.append(allocator, .{
+                    .name = b_name,
+                    .target_port = b_port,
+                    .executable = b_exe,
+                    .user_data_dir = b_dir,
+                    .flags = try flags_list.toOwnedSlice(allocator),
+                    .enabled = b_enabled,
+                });
             }
         }
 
-        return try out.toOwnedSlice(allocator);
+        res.browsers = try out.toOwnedSlice(allocator);
+        return res;
     }
 
     pub fn evalLaunch(
@@ -1636,11 +2178,7 @@ pub const ScriptEngine = struct {
         const global = qjs.JS_GetGlobalObject(self.ctx);
         defer qjs.JS_FreeValue(self.ctx, global);
 
-        var fn_val = qjs.JS_GetPropertyStr(self.ctx, global, "init_browser");
-        if (qjs.JS_IsFunction(self.ctx, fn_val) == 0) {
-            qjs.JS_FreeValue(self.ctx, fn_val);
-            fn_val = qjs.JS_GetPropertyStr(self.ctx, global, "on_launch");
-        }
+        const fn_val = qjs.JS_GetPropertyStr(self.ctx, global, "init_browser");
         defer qjs.JS_FreeValue(self.ctx, fn_val);
 
         if (qjs.JS_IsFunction(self.ctx, fn_val) == 0) {
@@ -1715,6 +2253,17 @@ pub const ScriptEngine = struct {
         self.lockJs();
         defer self.mutex.unlock();
 
+        {
+            const global = qjs.JS_GetGlobalObject(self.ctx);
+            defer qjs.JS_FreeValue(self.ctx, global);
+            _ = qjs.JS_SetPropertyStr(self.ctx, global, "__CDP_DRY_RUN", qjs.JS_NewBool(self.ctx, 1));
+        }
+        defer {
+            const global = qjs.JS_GetGlobalObject(self.ctx);
+            defer qjs.JS_FreeValue(self.ctx, global);
+            _ = qjs.JS_SetPropertyStr(self.ctx, global, "__CDP_DRY_RUN", qjs.JS_NewBool(self.ctx, 0));
+        }
+
         var report = TestReport{};
 
         std.debug.print("\n=====================================================\n", .{});
@@ -1727,7 +2276,7 @@ pub const ScriptEngine = struct {
             const global = qjs.JS_GetGlobalObject(self.ctx);
             defer qjs.JS_FreeValue(self.ctx, global);
 
-            const hooks = [_][]const u8{ "configure_browsers", "route", "on_challenge", "should_reap" };
+            const hooks = [_][]const u8{ "configure", "route", "on_challenge", "should_reap", "init_browser" };
             for (hooks) |h| {
                 var h_buf: [32:0]u8 = undefined;
                 @memcpy(h_buf[0..h.len], h);
@@ -1767,21 +2316,24 @@ pub const ScriptEngine = struct {
         const ch_action = self.evalChallenge("browser_a", "Security Check", "", "cloudflare");
         const reap_blank = self.evalShouldReap(true, true);
         const reap_last = self.evalShouldReap(true, false);
-        const conf_res = try self.evalConfigureBrowsers(allocator, &.{}, 10000, "0.0.0.0", "127.0.0.1");
+        const default_cfg = try config.getDefaultConfig(allocator);
+        var conf_res = try self.evalConfigure(allocator, default_cfg);
         var launch_res = try self.evalLaunch(allocator, "browser_a", 10001, "./data/browser_a", false);
         self.lockJs();
 
-        defer {
-            for (conf_res) |*b| b.deinit(allocator);
-            allocator.free(conf_res);
-        }
+        defer conf_res.deinit(allocator);
         defer launch_res.deinit(allocator);
 
-        if (conf_res.len >= 1) {
-            std.debug.print("  ✔ [configure_browsers] configured {d} browser(s) dynamically\n", .{conf_res.len});
+        const cfg_valid = conf_res.status_port > 0 and
+            conf_res.base_port > 0 and
+            conf_res.watchdog.interval_seconds > 0 and
+            conf_res.reaper.interval_seconds > 0 and
+            conf_res.browsers.len >= 1;
+        if (cfg_valid) {
+            std.debug.print("  ✔ [configure]          valid supervisor config & {d} browser(s)\n", .{conf_res.browsers.len});
             report.passed += 1;
         } else {
-            std.debug.print("  ✖ [configure_browsers] failed to return any browsers\n", .{});
+            std.debug.print("  ✖ [configure]          invalid supervisor config or empty browser list\n", .{});
             report.failed += 1;
         }
 
@@ -1821,10 +2373,10 @@ pub const ScriptEngine = struct {
         }
 
         if (launch_res.flags.len >= 1 or launch_res.executable != null) {
-            std.debug.print("  ✔ [on_launch]          returns valid config (flags: {d}, exe: {s})\n", .{ launch_res.flags.len, if (launch_res.executable) |e| e else "auto" });
+            std.debug.print("  ✔ [init_browser]       returns valid config (flags: {d}, exe: {s})\n", .{ launch_res.flags.len, if (launch_res.executable) |e| e else "auto" });
             report.passed += 1;
         } else {
-            std.debug.print("  ✖ [on_launch]          expected launch flags or executable\n", .{});
+            std.debug.print("  ✖ [init_browser]       expected launch flags or executable\n", .{});
             report.failed += 1;
         }
 
@@ -1880,7 +2432,6 @@ pub const ScriptEngine = struct {
     pub fn dumpDefaultConfig(dest_path: []const u8) !void {
         try writeFile(dest_path, default_config_js);
     }
-    pub const dumpDefaultRules = dumpDefaultConfig;
 
 extern "c" fn fseek(stream: ?*anyopaque, offset: c_long, whence: c_int) c_int;
 extern "c" fn ftell(stream: ?*anyopaque) c_long;

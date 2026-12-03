@@ -9,7 +9,7 @@ This document serves as the complete reference for configuring **`cdp-sup`**, wr
 `cdp-sup` supports flexible configuration loading to suit both simple single-file scripts and enterprise modular setups.
 
 ### 1. Single File Loading (`config.js`)
-By default, `cdp-sup` searches the current working directory for `config.js` (or a legacy `rules.js`). You can also specify an explicit path using the `--config` flag:
+By default, `cdp-sup` searches the current working directory for `config.js`. You can also specify an explicit path using the `--config` flag:
 
 ```bash
 # Load specific configuration script
@@ -26,20 +26,20 @@ cdp-sup --config ./config/
 
 When a directory path is passed:
 1. `cdp-sup` scans the directory for all files ending in `.js`.
-2. Files are sorted in **alphanumeric order** (e.g. `01_discovery.js`, `10_routing.js`, `20_sentinel.js`, `99_tests.js`).
-3. Each script is evaluated sequentially inside the shared QuickJS context.
-4. Functions and variables declared in earlier files are immediately available to subsequent files.
+2. Files are sorted in **alphanumeric order** (e.g. `01_topology.js`, `10_routing.js`, `20_sentinel.js`, `99_tests.js`).
+3. Each script is evaluated sequentially file-by-file inside the shared QuickJS context (preserving exact `filename:line` error reporting).
+4. Functions and variables declared in earlier files remain available to subsequent files, while multiple `configure(cfg)` and `test(assert)` definitions across files (or `load()` imports) are chained in load order.
 
 #### Recommended Directory Layout
 ```
 my-cdp-config/
 ├── 01_environment.js    # Sets up global variables, API endpoints, tokens
-├── 02_discovery.js      # Implements configure_browsers()
+├── 02_topology.js       # Implements configure(cfg) (supervisor settings & browsers)
 ├── 10_routing.js        # Implements route() and domain rules
 ├── 20_sentinel.js       # Implements on_challenge() anti-bot reactions
 ├── 30_reaper.js         # Implements should_reap() tab hygiene logic
 ├── 40_lifecycle.js      # Implements init_browser() pre-spawn flag overrides
-└── 99_tests.js          # Implements test(assert) unit tests
+└── 99_tests.js          # Implements test(assert) unit tests (chained)
 ```
 
 ### 3. Explicit Modular Imports via `load(path)`
@@ -61,10 +61,10 @@ function route(ctx) {
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
-│ 1. TOPOLOGY & DISCOVERY: configure_browsers(configured, ctx)           │
+│ 1. SUPERVISOR & TOPOLOGY: configure(cfg)                               │
 │    • Fired once on startup before network binding and browser spawning │
-│    • Merges static config with system discovery (Chrome, Edge, Brave)  │
-│    • Returns: Array of browser configuration objects                   │
+│    • Chainable across directory files & load(); CLI flags win last     │
+│    • Returns: Partial supervisor & optional browsers[] override object   │
 └──────────────────────────────────┬─────────────────────────────────────┘
                                    │
 ┌──────────────────────────────────▼─────────────────────────────────────┐
@@ -89,7 +89,7 @@ function route(ctx) {
 └──────────────────────────────────┬─────────────────────────────────────┘
                                    │
 ┌──────────────────────────────────▼─────────────────────────────────────┐
-│ 5. PROCESS PRE-SPAWN: init_browser(ctx) [alias: on_launch]             │
+│ 5. PROCESS PRE-SPAWN: init_browser(ctx)                                │
 │    • Fired immediately before spawning or restarting a browser process │
 │    • Returns: { executable?, user_data_dir?, flags? } or string[]      │
 └──────────────────────────────────┬─────────────────────────────────────┘
@@ -103,74 +103,71 @@ function route(ctx) {
 
 ---
 
-## 1. Topology & Discovery: `configure_browsers(configured, ctx)`
+## 1. Supervisor & Topology: `configure(cfg)`
 
-Invoked on supervisor startup before port allocation and process spawning. Finalizes the inventory of browser instances.
+Invoked on supervisor startup before network binding, port allocation, and process spawning. If multiple modular files (or `load()` imports) define `configure(cfg)`, each runs sequentially, passing the merged configuration forward. Precedence is strictly **`CLI flags > configure(cfg) chain > built-in defaults`**.
 
-### Parameters
-- **`configured`** `(Array<Object>)`: Any browsers explicitly specified in an optional static config file (or `[]` if zero-config).
-- **`ctx`** `(Object)`:
-  - `ctx.base_port` `(number)`: Base starting port (default: `9222`).
-  - `ctx.bind_address` `(string)`: IP address supervisor binds to (e.g. `'0.0.0.0'`).
-  - `ctx.lan_ip` `(string)`: Informational host LAN IP.
+> **Deprecated hooks**: Defining removed legacy hooks `configure_browsers` or `on_launch` is a hard error at startup and in `--test`.
+
+### Parameter
+- **`cfg`** `(Object)` — Current accumulated supervisor configuration:
+  - `cfg.bind_address` `(string)`: Gateway IPv4 bind address (default: `'0.0.0.0'`).
+  - `cfg.lan_ip` `(string)`: Informational host LAN IP (default: `'0.0.0.0'`).
+  - `cfg.status_port` `(number)`: Unified gateway HTTP/WS port (default: `9220`).
+  - `cfg.base_port` `(number)`: Starting port for dynamic browser allocation (default: `9222`).
+  - `cfg.log_file` `(string)`: Optional log file path (default: `''`; overridden by `--log-file`).
+  - `cfg.watchdog` `(Object)`: `{ enabled, interval_seconds, auto_restart, max_consecutive_failures, cooldown_seconds, idle_timeout_seconds, lazy }`.
+  - `cfg.reaper` `(Object)`: `{ enabled, interval_seconds, keep_minimum_tabs, blank_tab_grace_seconds, orphan_tab_grace_seconds }`.
+  - `cfg.browsers` `(Array<Object>)`: Current browser pool (`[]` before any link defines one).
 
 ### Return Value Schema
-Must return an **Array of Browser Objects**:
+Return a **partial Object** containing only the fields you want to override (`watchdog` and `reaper` merge key-by-key across chained `configure()` calls; returning a `browsers` array replaces `cfg.browsers` and enriches each entry; omitting `browsers` across the entire chain falls back to `discoverBrowsers()`):
 ```javascript
-[
-  {
-    name: "chrome",            // string (unique identifier)
-    target_port: 0,            // number (0 = auto-allocate sequentially from base_port)
-    executable: "auto",        // string (full binary path, or 'auto' to search system paths)
-    user_data_dir: "./data/chrome", // string (profile directory path)
-    flags: [                   // string[] (CLI arguments)
-      "--disable-blink-features=AutomationControlled",
-      "--no-first-run",
-      "--no-default-browser-check"
-    ],
-    enabled: true              // boolean (true to launch and supervise)
-  }
-]
+{
+  bind_address: '127.0.0.1',
+  status_port: 9220,
+  base_port: 9222,
+  log_file: './data/cdp-sup.log',
+  watchdog: { idle_timeout_seconds: 300, lazy: true },
+  reaper: { keep_minimum_tabs: 1 },
+  browsers: [
+    {
+      name: 'chrome',                 // string (unique identifier)
+      target_port: 0,                 // number (0 = auto-allocate skipping status_port)
+      executable: 'auto',             // string (full binary path, or 'auto')
+      user_data_dir: './data/chrome', // string (profile directory path)
+      flags: [                        // string[] (CLI arguments)
+        '--disable-blink-features=AutomationControlled',
+        '--no-first-run',
+        '--no-default-browser-check'
+      ],
+      enabled: true                   // boolean (true to launch and supervise)
+    }
+  ]
+}
 ```
 
 ### Example Implementation
 ```javascript
-function configure_browsers(configured, ctx) {
-  // If static browsers were configured, preserve and enrich them
-  if (Array.isArray(configured) && configured.length > 0) {
-    return configured.map(b => ({
-      name: b.name,
-      target_port: b.target_port || 0,
-      executable: b.executable || 'auto',
-      user_data_dir: b.user_data_dir || `./data/${b.name}`,
-      flags: b.flags || ['--no-first-run', '--no-default-browser-check'],
-      enabled: b.enabled !== false
-    }));
-  }
+// 01_supervisor.js — Global tuning & auto-discovered pool
+function configure(cfg) {
+  const browsers = cfg.browsers.length > 0 ? cfg.browsers : discoverBrowsers();
+  return {
+    bind_address: '0.0.0.0',
+    watchdog: { idle_timeout_seconds: 300, lazy: true },
+    reaper: { keep_minimum_tabs: 1 },
+    browsers: browsers.map(b => ({
+      ...b,
+      flags: ['--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check']
+    }))
+  };
+}
 
-  // Zero-config: Automatically discover all available browsers on host
-  const supported = ['chrome', 'edge', 'brave'];
-  const pool = [];
-
-  for (let name of supported) {
-    const exe = findBrowser(name);
-    if (exe) {
-      pool.push({
-        name: name,
-        target_port: 0, // Automatically assigned by cdp-sup socket probe
-        executable: exe,
-        user_data_dir: `./data/${name}`,
-        flags: [
-          '--disable-blink-features=AutomationControlled',
-          '--no-first-run',
-          '--no-default-browser-check'
-        ],
-        enabled: true
-      });
-    }
-  }
-
-  return pool;
+// 02_overrides.js — Optional chained partial tweak (leaves other watchdog keys intact)
+function configure(cfg) {
+  return {
+    watchdog: { cooldown_seconds: 45 }
+  };
 }
 ```
 
@@ -246,10 +243,10 @@ function route(ctx) {
 Fired whenever the sentinel detects anti-bot blocker signatures (Cloudflare *"Just a moment..."*, Akamai *"Access Denied"*, DataDome, PerimeterX, etc.) in active tab titles.
 
 ### Parameters (`ChallengeContext`)
-- **`ctx.browser`**: `{ name: string }` &rarr; The browser hosting the blocked tab.
+- **`ctx.browser`**: `{ name: string, target_port: number }` &rarr; The browser hosting the blocked tab.
 - **`ctx.tab`**: `{ id: string, title: string, url: string }` &rarr; Tab metadata.
-- **`ctx.challenge`**: `'cloudflare' | 'akamai' | 'datadome' | 'perimeterx' | 'generic'`.
-- **`ctx.browsers`**: Array of all browsers in the pool.
+- **`ctx.challenge`**: `'cloudflare' | 'akamai' | 'datadome' | 'perimeterx' | 'kasada' | 'recaptcha' | 'generic'`.
+- **`ctx.browsers`**: Array of all browsers in the pool with health and tab metrics.
 
 ### Return Values
 - `{ action: 'await_human', hold_seconds: 900 }` (or `'await_human'`): Keeps the challenged tab open and immune to orphan reaping / idle culling for `hold_seconds`, focuses the tab, fails over multi-browser pools during the hold, and auto-resumes (`on_challenge_resolved`) once solved or cleared via `/resolve`.
@@ -318,7 +315,7 @@ function should_reap(ctx) {
 
 ---
 
-## 5. Process Pre-Spawn: `init_browser(ctx)` [alias: `on_launch`]
+## 5. Process Pre-Spawn: `init_browser(ctx)`
 
 Invoked right before a browser process is launched or auto-restarted after a crash.
 
@@ -397,15 +394,17 @@ The embedded QuickJS runtime provides direct access to high-performance native h
 
 | API | Signature | Description |
 | :--- | :--- | :--- |
-| `console.log/warn/error` | `console.log(...args)` | Host-bridged formatted stdout/stderr logging. |
+| `console.log/warn/error` | `console.log(...args)` | Host-bridged logging (written to stderr and `--log-file`). |
 | `env` / `process.env` | `env(key)` / `process.env[key]` | Reads host environment variables. |
 | `sleep` | `sleep(ms)` | Synchronous millisecond pause. |
-| `fetch` | `fetch(url, [options])` | HTTP client with sync and detached background async modes. |
+| `fetch` | `fetch(url, [options])` | HTTP client supporting custom `headers`, `method`, `body`, and sync or `{ async: true }` modes. |
 | `exec` | `exec(cmd, [args])` | Executes host system binaries; returns `{ exit_code, ok }`. |
 | `fs.existsSync` / `fileExists`| `fs.existsSync(path)` | Synchronous file existence check. |
 | `process.platform` | `'win32' \| 'linux' \| 'darwin'` | Host operating system identifier. |
 | `process.arch` | `'x64' \| 'arm64' \| 'unknown'` | Host CPU architecture identifier. |
-| `load` | `load(path)` | Dynamically loads and evaluates another JS file into scope. |
+| `findBrowser` | `findBrowser(name)` | Probes standard host paths and `<NAME>_PATH` env overrides for a browser (`chrome`, `edge`, `brave`, `chromium`, `vivaldi`, `opera`, `arc`, `thorium`). |
+| `discoverBrowsers` | `discoverBrowsers()` | Scans all supported Chromium engines on the host and returns an enriched browser pool array. |
+| `load` | `load(path)` | Dynamically loads and evaluates another JS file into scope, chaining any `configure()` / `test()` hooks it defines at the call site. |
 
 ### `fetch(url, [options])` Deep-Dive
 ```javascript

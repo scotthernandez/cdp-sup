@@ -109,8 +109,9 @@ Supported flags (from [`src/main.zig`](src/main.zig)):
 | `-l, --log-file <PATH>` | Append clean UTF-8 logs directly to `<PATH>`. |
 | `-e, --env-file <PATH>` | Load `KEY=VALUE` environment variables (e.g. notification tokens) from `<PATH>`. |
 | `--idle-timeout <SEC>` | Auto-cull idle browsers after `SEC` seconds (default: `300`, `0` = disabled). |
-| `--init`, `--init-rules` | Generate default `config.js` in the current directory. |
-| `--test`, `--test-rules [PATH]` | Validate and dry-run configuration (default: `./config.js`). |
+| `--init` | Generate default `config.js` in the current directory (pass `--force` to overwrite). |
+| `--force` | Allow `--init` to overwrite an existing `config.js`. |
+| `--test [PATH]` | Validate and dry-run configuration (default: `./config.js`). |
 | `-h, --help` | Print CLI help information. |
 
 ---
@@ -159,7 +160,7 @@ Launch alongside a virtual display (`Xvfb`) or inside a container exposing `:922
 
 ## Testing & Verification
 
-- **59 Native Zig Unit & Tier 1 CDP Conformance Tests**: Cover configuration topology, socket piping, HTTP parsing, QuickJS cross-thread stack-top updates, watchdog cooldowns, blank-tab anchor protection, active WebSocket idle-cull guards, and full hermetic `devtools_http_handler` / `/devtools/page/new` conformance in [`src/test_cdp_compliance.zig`](src/test_cdp_compliance.zig). Every exported module is checked via `std.testing.refAllDecls(@This())` in [`src/root.zig`](src/root.zig).
+- **74 Native Zig Unit & Tier 1 CDP Conformance Tests**: Cover configuration topology and `configure()`/`test()` chaining, socket piping, HTTP parsing, QuickJS cross-thread stack-top updates, watchdog cooldowns, blank-tab anchor protection, active WebSocket idle-cull guards, and full hermetic `devtools_http_handler` / `/devtools/page/new` conformance in [`src/test_cdp_compliance.zig`](src/test_cdp_compliance.zig). Every exported module is checked via `std.testing.refAllDecls(@This())` in [`src/root.zig`](src/root.zig).
 - **Tier 2 Live Multi-Framework E2E Suite (`tests/cdp_compliance_e2e.mjs`)**: Verifies live headless Chromium against Playwright (`connectOverCDP`), Puppeteer (`User-Agent: node` + `browserURL`), raw flattened CDP multiplexing, concurrent `/devtools/page/new` isolation/cleanup, and `/cull` lazy wake cycles in GitHub Actions CI.
 - **CLI Dry-Run Validation (`--test`)**:
   ```bash
@@ -173,6 +174,7 @@ Launch alongside a virtual display (`Xvfb`) or inside a container exposing `:922
 
 | Document | Contents |
 | :--- | :--- |
+| **[docs/SPEC.md](docs/SPEC.md)** | Concise specification covering configuration, expected behavior, and unmanaged/non-goal boundaries. |
 | **[docs/GOALS.md](docs/GOALS.md)** | Project vision, problem statement, core architectural goals, and non-goals. |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Subsystems, Gateway/WS pumping internals, watchdog/reaper mechanics, and threading model. |
 | **[docs/CONFIGURATION_AND_HOOKS.md](docs/CONFIGURATION_AND_HOOKS.md)** | JS configuration loading (`config.js`, directories, `load()`), lifecycle hooks, and host APIs. |

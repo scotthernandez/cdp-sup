@@ -142,6 +142,10 @@ pub const WatchdogService = struct {
     }
 
     pub fn start(self: *WatchdogService) !void {
+        if (!self.cfg.watchdog.enabled) {
+            std.log.info("[WATCHDOG] Disabled by configuration.", .{});
+            return;
+        }
         const thread = try std.Thread.spawn(.{}, runLoop, .{self});
         thread.detach();
     }

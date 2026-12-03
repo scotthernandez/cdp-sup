@@ -154,7 +154,7 @@ test "ScriptEngine: on_challenge() returns failover" {
     try testing.expect(action == .failover);
 }
 
-test "ScriptEngine: on_launch() returns LaunchResult" {
+test "ScriptEngine: init_browser() returns LaunchResult" {
     const allocator = testing.allocator;
     var engine = try script.ScriptEngine.init(allocator, "");
     defer engine.deinit();
@@ -257,20 +257,21 @@ test "ScriptEngine: jsExec handles empty and multiple arguments without slice pa
     try testing.expect(ok);
 }
 
-test "ScriptEngine: evalConfigureBrowsers validates topology enrichment" {
+test "ScriptEngine: evalConfigure validates topology enrichment and supervisor defaults" {
     const allocator = testing.allocator;
     var engine = try script.ScriptEngine.init(allocator, "");
     defer engine.deinit();
 
-    const discovered = try engine.evalConfigureBrowsers(allocator, &.{}, 19500, "0.0.0.0", "127.0.0.1");
-    defer {
-        for (discovered) |*d| d.deinit(allocator);
-        allocator.free(discovered);
-    }
+    const config_mod = @import("config.zig");
+    const defaults = try config_mod.getDefaultConfig(allocator);
+    var res = try engine.evalConfigure(allocator, defaults);
+    defer res.deinit(allocator);
 
-    try testing.expect(discovered.len >= 1);
-    try testing.expectEqualStrings("chrome", discovered[0].name);
-    try testing.expect(discovered[0].flags.len >= 2);
+    try testing.expectEqual(@as(u16, 9220), res.status_port);
+    try testing.expectEqual(@as(u16, 9222), res.base_port);
+    try testing.expect(res.browsers.len >= 1);
+    try testing.expectEqualStrings("chrome", res.browsers[0].name);
+    try testing.expect(res.browsers[0].flags.len >= 2);
 }
 
 test "ScriptEngine: readFileAlloc and writeFile file I/O operations" {
@@ -496,8 +497,8 @@ test "ScriptEngine: custom config inherits prelude helpers findBrowser and notif
         const f = try std.Io.Dir.cwd().createFile(std.testing.io, tmp_path, .{});
         defer f.close(std.testing.io);
         try f.writeStreamingAll(std.testing.io,
-            \\function configure_browsers() {
-            \\  return [{ name: "chrome", target_port: 9222, enabled: true }];
+            \\function configure() {
+            \\  return { browsers: [{ name: "chrome", target_port: 9222, enabled: true }] };
             \\}
             \\function on_challenge(ctx) {
             \\  notifyChallenge(ctx);
@@ -514,4 +515,240 @@ test "ScriptEngine: custom config inherits prelude helpers findBrowser and notif
     const action = engine.evalChallengeDetailed("chrome", 9222, "TAB9", "Security Check", "https://example.com", "cloudflare");
     try testing.expect(action == .await_human);
     try testing.expectEqual(@as(u32, 300), action.await_human);
+
+    // Verify Gotify/Telegram payloads use real newlines (not literal "\n")
+    try testing.expect(engine.evalRaw(
+        \\(() => {
+        \\  const origEnv = globalThis.env;
+        \\  const origFetch = globalThis.fetch;
+        \\  let sent = [];
+        \\  globalThis.env = (k) => {
+        \\    if (k === 'GOTIFY_URL') return 'http://127.0.0.1:9999/message';
+        \\    if (k === 'GOTIFY_TOKEN') return 'tok';
+        \\    if (k === 'CDP_PUBLIC_URL') return 'http://127.0.0.1:9220';
+        \\    return origEnv(k);
+        \\  };
+        \\  globalThis.fetch = (url, opts) => { sent.push({ url, body: JSON.parse(opts.body) }); return { ok: true, status: 200 }; };
+        \\  notifyChallenge({ browser: { name: 'chrome' }, challenge: 'cloudflare', tab: { title: 'Just a moment...', url: 'https://example.com' } });
+        \\  globalThis.env = origEnv;
+        \\  globalThis.fetch = origFetch;
+        \\  if (sent.length !== 1) return false;
+        \\  const msg = sent[0].body.message;
+        \\  return msg.indexOf('\n') > 0 && msg.indexOf('\\n') === -1 && msg.indexOf('/blocked') > 0;
+        \\})()
+    ));
+}
+
+test "ScriptEngine: custom config without configure() inherits discovery and evalChallengeWithBrowsers populates ctx.browsers" {
+    const allocator = testing.allocator;
+    const tmp_path = "/tmp/test_custom_no_configure.js";
+    {
+        const f = try std.Io.Dir.cwd().createFile(std.testing.io, tmp_path, .{});
+        defer f.close(std.testing.io);
+        try f.writeStreamingAll(std.testing.io,
+            \\function on_challenge(ctx) {
+            \\  if (!Array.isArray(ctx.browsers) || ctx.browsers.length !== 2) return 'ignore';
+            \\  if (ctx.browsers[1].name === 'edge' && ctx.browsers[1].is_healthy) return 'failover';
+            \\  return 'notify_only';
+            \\}
+            \\function route(ctx) {
+            \\  return ctx.strategy.first_healthy;
+            \\}
+        );
+    }
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, tmp_path) catch {};
+
+    var engine = try script.ScriptEngine.init(allocator, tmp_path);
+    defer engine.deinit();
+
+    const browsers = [_]script.BrowserMetric{
+        .{ .name = "chrome", .target_port = 9222, .is_healthy = false, .tab_count = 1 },
+        .{ .name = "edge", .target_port = 9223, .is_healthy = true, .tab_count = 0 },
+    };
+
+    const action = engine.evalChallengeWithBrowsers("chrome", 9222, "TAB1", "Just a moment...", "https://example.com", "cloudflare", &browsers);
+    try testing.expect(action == .failover);
+
+    const decision = engine.evalRoute(.{
+        .status = .new,
+        .request = .{ .domain = null, .client_ip = "127.0.0.1", .path = "/json/version" },
+        .browsers = &browsers,
+    });
+    try testing.expectEqualStrings("first_healthy", decision.strategy.?);
+
+    const config_mod = @import("config.zig");
+    var defaults = try config_mod.getDefaultConfig(allocator);
+    defaults.base_port = 19600;
+    var conf_res = try engine.evalConfigure(allocator, defaults);
+    defer conf_res.deinit(allocator);
+    try testing.expect(conf_res.browsers.len >= 1);
+    try testing.expect(engine.evalRaw("findBrowser('vivaldi') === null || typeof findBrowser('vivaldi') === 'string'"));
+}
+
+test "ScriptEngine: chained configure() and test() across modular directory and load()" {
+    const allocator = testing.allocator;
+    const dir_path = "/tmp/cdp_sup_chain_test_dir";
+    const sub_file = "/tmp/cdp_sup_chain_loaded.js";
+    std.Io.Dir.cwd().deleteTree(std.testing.io, dir_path) catch {};
+    std.Io.Dir.cwd().deleteFile(std.testing.io, sub_file) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, sub_file) catch {};
+
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, dir_path);
+    try script.writeFile(sub_file,
+        \\function configure(cfg) {
+        \\  return { watchdog: { cooldown_seconds: 77 } };
+        \\}
+    );
+    try script.writeFile("/tmp/cdp_sup_chain_test_dir/01_supervisor.js",
+        \\load('/tmp/cdp_sup_chain_loaded.js');
+        \\function configure(cfg) {
+        \\  return {
+        \\    bind_address: '127.0.0.1',
+        \\    base_port: 9400,
+        \\    watchdog: { idle_timeout_seconds: 600 }
+        \\  };
+        \\}
+        \\function test(assert) {
+        \\  assert.equal(1 + 1, 2, 'first test chained');
+        \\}
+    );
+    try script.writeFile("/tmp/cdp_sup_chain_test_dir/02_browsers.js",
+        \\function configure(cfg) {
+        \\  return {
+        \\    browsers: [
+        \\      { name: 'chrome', target_port: cfg.base_port, enabled: true },
+        \\      { name: 'edge', target_port: 0, enabled: true }
+        \\    ]
+        \\  };
+        \\}
+    );
+    try script.writeFile("/tmp/cdp_sup_chain_test_dir/03_flags.js",
+        \\function configure(cfg) {
+        \\  return {
+        \\    browsers: cfg.browsers.map(function(b) {
+        \\      return {
+        \\        name: b.name,
+        \\        target_port: b.target_port,
+        \\        flags: b.flags.concat(['--headless=new'])
+        \\      };
+        \\    })
+        \\  };
+        \\}
+        \\function init_browser(ctx) {
+        \\  return { flags: ['--no-first-run'] };
+        \\}
+        \\function test(assert) {
+        \\  const c = configure();
+        \\  assert.equal(c.watchdog.cooldown_seconds, 77, 'loaded configure preserved');
+        \\  assert.equal(c.watchdog.idle_timeout_seconds, 600, 'first configure merged');
+        \\}
+    );
+
+    var engine = try script.ScriptEngine.init(allocator, dir_path);
+    defer engine.deinit();
+
+    const config_mod = @import("config.zig");
+    const defaults = try config_mod.getDefaultConfig(allocator);
+    var res = try engine.evalConfigure(allocator, defaults);
+    defer res.deinit(allocator);
+
+    try testing.expectEqualStrings("127.0.0.1", res.bind_address.?);
+    try testing.expectEqual(@as(u16, 9400), res.base_port);
+    try testing.expectEqual(@as(u32, 77), res.watchdog.cooldown_seconds);
+    try testing.expectEqual(@as(u32, 600), res.watchdog.idle_timeout_seconds);
+    try testing.expectEqual(@as(usize, 2), res.browsers.len);
+    try testing.expectEqual(@as(u16, 9400), res.browsers[0].target_port);
+    try testing.expectEqualStrings("--headless=new", res.browsers[0].flags[res.browsers[0].flags.len - 1]);
+
+    const report = try engine.runRuleSelfTest(allocator);
+    try testing.expectEqual(@as(usize, 0), report.failed);
+    try testing.expectEqual(@as(usize, 3), report.custom_assertions);
+}
+
+test "ScriptEngine: deprecated configure_browsers() and on_launch() hooks fail loudly" {
+    const allocator = testing.allocator;
+
+    const p1 = "/tmp/test_deprecated_configure_browsers.js";
+    try script.writeFile(p1, "function configure_browsers() { return []; }");
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, p1) catch {};
+    try testing.expectError(error.DeprecatedHookConfigureBrowsers, script.ScriptEngine.init(allocator, p1));
+
+    const p2 = "/tmp/test_deprecated_on_launch.js";
+    try script.writeFile(p2, "function on_launch() { return []; }");
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, p2) catch {};
+    try testing.expectError(error.DeprecatedHookOnLaunch, script.ScriptEngine.init(allocator, p2));
+}
+
+test "ScriptEngine: fetch() forwards arbitrary custom headers" {
+    const allocator = testing.allocator;
+    const net_util = @import("net_util.zig");
+    net_util.initNetworking();
+
+    const port = net_util.findNextAvailablePort(.{ 127, 0, 0, 1 }, 28800, 200) orelse return error.NoPortAvailable;
+    const listener = try net_util.listenTcp(.{ 127, 0, 0, 1 }, port);
+    defer net_util.closeSocket(listener);
+
+    const ServerState = struct {
+        listener: std.posix.fd_t,
+        captured: [2048]u8 = @splat(0),
+        captured_len: usize = 0,
+    };
+    var srv_state = ServerState{ .listener = listener };
+
+    const ServerFn = struct {
+        fn run(st: *ServerState) void {
+            const client = net_util.acceptTcp(st.listener) catch return;
+            defer net_util.closeSocket(client);
+            net_util.setSocketTimeouts(client, 2000);
+            var total: usize = 0;
+            while (total < st.captured.len) {
+                const n = net_util.recvSocket(client, st.captured[total..]);
+                if (n <= 0) break;
+                total += @intCast(n);
+                if (std.mem.indexOf(u8, st.captured[0..total], "\r\n\r\n") != null) {
+                    // Check if body is also expected
+                    if (std.mem.indexOf(u8, st.captured[0..total], "payload-abc") != null) break;
+                }
+            }
+            st.captured_len = total;
+            _ = net_util.sendSocket(client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    };
+
+    const thr = try std.Thread.spawn(.{}, ServerFn.run, .{&srv_state});
+
+    var engine = try script.ScriptEngine.init(allocator, "");
+    defer engine.deinit();
+
+    var code_buf: [512]u8 = undefined;
+    const js_code = try std.fmt.bufPrint(&code_buf,
+        \\(function() {{
+        \\  const res = fetch('http://127.0.0.1:{d}/hook', {{
+        \\    method: 'POST',
+        \\    headers: {{
+        \\      'Authorization': 'Bearer secret-tok',
+        \\      'X-Test-Header': 'hello-zig',
+        \\      'Content-Type': 'text/plain'
+        \\    }},
+        \\    body: 'payload-abc'
+        \\  }});
+        \\  return res.status === 200 && res.text() === 'ok';
+        \\}})()
+    , .{port});
+
+    const ok = engine.evalRaw(js_code);
+    if (!ok) {
+        if (net_util.connectTcp(.{ 127, 0, 0, 1 }, port) catch null) |wfd| {
+            net_util.closeSocket(wfd);
+        }
+    }
+    thr.join();
+
+    try testing.expect(ok);
+    const req_str = srv_state.captured[0..srv_state.captured_len];
+    try testing.expect(std.mem.indexOf(u8, req_str, "Bearer secret-tok") != null);
+    try testing.expect(std.mem.indexOf(u8, req_str, "hello-zig") != null);
+    try testing.expect(std.mem.indexOf(u8, req_str, "text/plain") != null);
+    try testing.expect(std.mem.indexOf(u8, req_str, "payload-abc") != null);
 }

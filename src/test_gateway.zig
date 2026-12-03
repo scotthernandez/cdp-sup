@@ -92,3 +92,19 @@ test "Gateway: buildUpstreamNewTabPath preserves target URLs and strips gateway 
         status.StatusServer.buildUpstreamNewTabPath("/json/new?domain=example.com&url=https://example.com/test", &buf),
     );
 }
+
+test "Gateway: appendJsonEscaped produces valid JSON across special and control characters" {
+    const allocator = testing.allocator;
+    const raw_input = "browser \"alpha\" \\ test\nline2\r\t\x08\x0c\x01end";
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"name\":\"");
+    try status.appendJsonEscaped(&out, allocator, raw_input);
+    try out.appendSlice(allocator, "\"}");
+
+    const Payload = struct { name: []const u8 };
+    const parsed = try std.json.parseFromSlice(Payload, allocator, out.items, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(raw_input, parsed.value.name);
+}

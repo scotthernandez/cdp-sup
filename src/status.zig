@@ -40,12 +40,81 @@ fn isSafeHeaderValue(val: []const u8) bool {
     return true;
 }
 
+pub fn appendHtmlEscaped(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    for (s) |c| {
+        switch (c) {
+            '&' => try buf.appendSlice(allocator, "&amp;"),
+            '<' => try buf.appendSlice(allocator, "&lt;"),
+            '>' => try buf.appendSlice(allocator, "&gt;"),
+            '"' => try buf.appendSlice(allocator, "&quot;"),
+            '\'' => try buf.appendSlice(allocator, "&#39;"),
+            else => try buf.append(allocator, c),
+        }
+    }
+}
+
 fn isSafePathValue(val: []const u8) bool {
     if (val.len == 0 or val.len > 512) return false;
     for (val) |c| {
         if (c == '\r' or c == '\n' or c == 0 or c == ' ' or c == '\t') return false;
     }
     return true;
+}
+
+pub fn appendJsonEscaped(list: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    for (s) |c| {
+        switch (c) {
+            '"' => try list.appendSlice(allocator, "\\\""),
+            '\\' => try list.appendSlice(allocator, "\\\\"),
+            '\x08' => try list.appendSlice(allocator, "\\b"),
+            '\x0c' => try list.appendSlice(allocator, "\\f"),
+            '\n' => try list.appendSlice(allocator, "\\n"),
+            '\r' => try list.appendSlice(allocator, "\\r"),
+            '\t' => try list.appendSlice(allocator, "\\t"),
+            else => {
+                if (c < 0x20) {
+                    try list.print(allocator, "\\u00{x:0>2}", .{c});
+                } else {
+                    try list.append(allocator, c);
+                }
+            },
+        }
+    }
+}
+
+fn appendPromLabelEscaped(list: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    for (s) |c| {
+        switch (c) {
+            '\\' => try list.appendSlice(allocator, "\\\\"),
+            '"' => try list.appendSlice(allocator, "\\\""),
+            '\n' => try list.appendSlice(allocator, "\\n"),
+            else => try list.append(allocator, c),
+        }
+    }
+}
+
+fn formatClientIp(addr: std.Io.net.IpAddress, buf: *[64]u8) []const u8 {
+    switch (addr) {
+        .ip4 => |ip4| {
+            return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{
+                ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3],
+            }) catch "127.0.0.1";
+        },
+        .ip6 => |ip6| {
+            if (std.Io.net.Ip4Address.fromIp6(ip6)) |ip4| {
+                return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{
+                    ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3],
+                }) catch "127.0.0.1";
+            }
+            const formatted = std.fmt.bufPrint(buf, "{f}", .{addr}) catch return "::1";
+            if (std.mem.startsWith(u8, formatted, "[")) {
+                if (std.mem.indexOfScalar(u8, formatted, ']')) |close_idx| {
+                    return formatted[1..close_idx];
+                }
+            }
+            return formatted;
+        },
+    }
 }
 
 pub const GuidMap = struct {
@@ -225,6 +294,9 @@ pub const StatusServer = struct {
         router.get("/health", handleHealth, .{});
         router.get("/status", handleStatus, .{});
         router.get("/", handleStatus, .{});
+        router.get("/blocked", handleBlocked, .{});
+        router.get("/challenges", handleBlocked, .{});
+        router.get("/blocked.json", handleBlockedJson, .{});
         router.post("/rotate", handleRotate, .{});
         router.get("/rotate", handleRotate, .{});
         router.post("/cull", handleCull, .{});
@@ -309,27 +381,29 @@ pub const StatusServer = struct {
         }
     }
 
+    fn isPortUnmanaged(self: *StatusServer, port: u16) bool {
+        self.reaper_service.mutex.lock();
+        defer self.reaper_service.mutex.unlock();
+        for (self.reaper_service.statuses) |*st| {
+            if (st.target_port == port) {
+                return st.is_unmanaged;
+            }
+        }
+        return false;
+    }
+
     /// A browser is routable only if it is reachable AND not flagged unmanaged by the reaper
     /// (i.e. lacks a cdp-sup.pid anchor). Routing to unmanaged browsers leaks tabs because
     /// the reaper refuses to touch them.
     fn isRoutable(self: *StatusServer, port: u16) bool {
-        var unmanaged = false;
-        self.reaper_service.mutex.lock();
-        for (self.reaper_service.statuses) |*st| {
-            if (st.target_port == port) {
-                unmanaged = st.is_unmanaged;
-                break;
-            }
-        }
-        self.reaper_service.mutex.unlock();
-        if (unmanaged) {
+        if (self.isPortUnmanaged(port)) {
             std.log.warn("[GATEWAY] Refusing to route to unmanaged browser on port {d} (no cdp-sup.pid anchor)", .{port});
             return false;
         }
         return launcher.isBrowserHealthy(self.allocator, "127.0.0.1", port);
     }
 
-    fn selectBrowser(self: *StatusServer, domain_hint: ?[]const u8) ?u16 {
+    fn selectBrowser(self: *StatusServer, domain_hint: ?[]const u8, req_path: []const u8, client_ip: []const u8) ?u16 {
         var metrics = std.ArrayList(script.BrowserMetric).empty;
         defer metrics.deinit(self.allocator);
         self.collectMetrics(&metrics);
@@ -338,25 +412,41 @@ pub const StatusServer = struct {
             .status = .new,
             .request = .{
                 .domain = domain_hint,
-                .client_ip = "127.0.0.1",
-                .path = "/json/version",
+                .client_ip = client_ip,
+                .path = req_path,
             },
             .browsers = metrics.items,
         });
 
+        var chosen_strategy: []const u8 = decision.strategy orelse "least_tabs";
+
         if (decision.target_port) |port| {
             const in_cooldown = if (self.watchdog_service) |wd| wd.isBrowserInCooldown(port) else false;
-            if (!in_cooldown and self.isRoutable(port)) {
+            var known_healthy = false;
+            var is_challenged = false;
+            self.reaper_service.mutex.lock();
+            for (self.reaper_service.statuses) |*st| {
+                if (st.target_port == port) {
+                    known_healthy = st.is_healthy;
+                    is_challenged = st.challenge_detected or (time.getTimestamp() < st.human_hold_until);
+                    break;
+                }
+            }
+            self.reaper_service.mutex.unlock();
+
+            // Fast path: only probe immediately when the browser is believed to be running.
+            // Skipping the pre-probe on known-dormant browsers avoids a redundant ~2s Windows
+            // loopback SYN_SENT refusal before ensureRunning() performs its authoritative check.
+            if (!in_cooldown and known_healthy and self.isRoutable(port)) {
                 self.recordUsage(port);
                 return port;
             }
 
-            self.recordError(port);
             var failed_name: []const u8 = "unknown";
             for (self.cfg.browsers, 0..) |b, i| {
                 if (b.target_port == port and b.enabled) {
                     failed_name = b.name;
-                    if (!in_cooldown) {
+                    if (!in_cooldown and !self.isPortUnmanaged(port)) {
                         launcher.ensureRunning(self.allocator, b, self.script_engine, false) catch {};
                         if (self.isRoutable(port)) {
                             self.reaper_service.mutex.lock();
@@ -370,16 +460,24 @@ pub const StatusServer = struct {
                 }
             }
 
+            self.recordError(port);
             std.log.warn("[GATEWAY] Browser '{s}' (port {d}) is down or cooling down! Running failover hook...", .{ failed_name, port });
+
+            const fail_reason: script.FailReason = if (is_challenged)
+                .challenge
+            else if (in_cooldown)
+                .cooldown
+            else
+                .@"unreachable";
 
             const failover_decision = self.script_engine.evalRoute(.{
                 .status = .failover,
                 .failed_browser_name = failed_name,
-                .fail_reason = if (in_cooldown) .cooldown else .@"unreachable",
+                .fail_reason = fail_reason,
                 .request = .{
                     .domain = domain_hint,
-                    .client_ip = "127.0.0.1",
-                    .path = "/json/version",
+                    .client_ip = client_ip,
+                    .path = req_path,
                 },
                 .browsers = metrics.items,
             });
@@ -391,41 +489,82 @@ pub const StatusServer = struct {
                     return f_port;
                 }
             }
+            if (failover_decision.strategy) |f_strat| {
+                chosen_strategy = f_strat;
+            }
         }
 
-        // Strategy fallback: least loaded healthy browser not in cooldown
-        var best_port: ?u16 = null;
-        var best_idx: ?usize = null;
-        var min_tabs: usize = std.math.maxInt(usize);
-        var max_last_active: i64 = -1;
+        // Strategy routing across healthy, non-cooldown, non-unmanaged browsers
+        const Candidate = struct {
+            idx: usize,
+            port: u16,
+            tab_count: usize,
+            last_active_time: i64,
+        };
+        var candidates = std.ArrayList(Candidate).empty;
+        defer candidates.deinit(self.allocator);
 
         self.reaper_service.mutex.lock();
         for (self.reaper_service.statuses, 0..) |*st, i| {
+            if (!self.cfg.browsers[i].enabled) continue;
             const in_cooldown = if (self.watchdog_service) |wd| wd.isBrowserInCooldown(st.target_port) else false;
-            if (st.is_healthy and !in_cooldown) {
-                if (st.tab_count < min_tabs or (st.tab_count == min_tabs and st.last_active_time > max_last_active)) {
-                    min_tabs = st.tab_count;
-                    max_last_active = st.last_active_time;
-                    best_port = st.target_port;
-                    best_idx = i;
-                }
+            if (st.is_healthy and !in_cooldown and !st.is_unmanaged) {
+                candidates.append(self.allocator, .{
+                    .idx = i,
+                    .port = st.target_port,
+                    .tab_count = st.tab_count,
+                    .last_active_time = st.last_active_time,
+                }) catch {};
             }
         }
         self.reaper_service.mutex.unlock();
 
-        if (best_port) |p| {
-            if (self.isRoutable(p)) {
-                self.recordUsage(p);
-                return p;
-            }
-            if (best_idx) |idx| {
-                self.reaper_service.markStopped(idx);
+        if (candidates.items.len > 0) {
+            if (std.mem.eql(u8, chosen_strategy, "round_robin")) {
+                const start_offset = self.round_robin_counter.fetchAdd(1, .acq_rel) % candidates.items.len;
+                var k: usize = 0;
+                while (k < candidates.items.len) : (k += 1) {
+                    const cand = candidates.items[(start_offset + k) % candidates.items.len];
+                    if (self.isRoutable(cand.port)) {
+                        self.recordUsage(cand.port);
+                        return cand.port;
+                    }
+                    self.reaper_service.markStopped(cand.idx);
+                }
+            } else if (std.mem.eql(u8, chosen_strategy, "first_healthy")) {
+                for (candidates.items) |cand| {
+                    if (self.isRoutable(cand.port)) {
+                        self.recordUsage(cand.port);
+                        return cand.port;
+                    }
+                    self.reaper_service.markStopped(cand.idx);
+                }
+            } else {
+                // least_tabs with MRU tie-breaker
+                while (candidates.items.len > 0) {
+                    var best_ci: usize = 0;
+                    for (candidates.items[1..], 1..) |cand, ci| {
+                        const best = candidates.items[best_ci];
+                        if (cand.tab_count < best.tab_count or
+                            (cand.tab_count == best.tab_count and cand.last_active_time > best.last_active_time))
+                        {
+                            best_ci = ci;
+                        }
+                    }
+                    const cand = candidates.orderedRemove(best_ci);
+                    if (self.isRoutable(cand.port)) {
+                        self.recordUsage(cand.port);
+                        return cand.port;
+                    }
+                    self.reaper_service.markStopped(cand.idx);
+                }
             }
         }
 
-        // Launch first enabled browser not in cooldown
+        // Launch first enabled browser not in cooldown or flagged unmanaged
         for (self.cfg.browsers, 0..) |b, i| {
             if (b.enabled) {
+                if (self.isPortUnmanaged(b.target_port)) continue;
                 const in_cooldown = if (self.watchdog_service) |wd| wd.isBrowserInCooldown(b.target_port) else false;
                 if (in_cooldown) continue;
 
@@ -522,12 +661,18 @@ pub const StatusServer = struct {
 
     fn resolveTargetPort(self: *StatusServer, id: []const u8, is_browser_guid: bool) ?u16 {
         if (id.len == 0) return null;
-        if (self.guid_map.get(id)) |p| return p;
+        if (self.guid_map.get(id)) |p| {
+            if (self.isPortUnmanaged(p)) {
+                self.guid_map.remove(id, self.allocator);
+                return null;
+            }
+            return p;
+        }
 
         // Cache miss: lazily scan healthy enabled backends so targets created
         // after failover or directly over browser CDP still route to their owner.
         for (self.cfg.browsers) |b| {
-            if (!b.enabled) continue;
+            if (!b.enabled or self.isPortUnmanaged(b.target_port)) continue;
             if (is_browser_guid) {
                 if (http.get(self.allocator, "127.0.0.1", b.target_port, "/json/version") catch null) |vr| {
                     var vr_copy = vr;
@@ -569,8 +714,10 @@ pub const StatusServer = struct {
     fn handleJsonVersion(self: *StatusServer, req: *httpz.Request, res: *httpz.Response) !void {
         std.log.info("[GATEWAY-HTTP] GET {s} (host: {?s})", .{ req.url.raw, req.header("host") });
         const domain_hint = extractDomainHint(req);
+        var ip_buf: [64]u8 = undefined;
+        const client_ip = formatClientIp(req.address, &ip_buf);
 
-        const target_port = self.selectBrowser(domain_hint) orelse {
+        const target_port = self.selectBrowser(domain_hint, req.url.path, client_ip) orelse {
             res.status = 503;
             res.content_type = .TEXT;
             res.body = "No browsers available";
@@ -682,7 +829,9 @@ pub const StatusServer = struct {
     fn handleJsonList(self: *StatusServer, req: *httpz.Request, res: *httpz.Response) !void {
         std.log.info("[GATEWAY-HTTP] GET {s} (host: {?s})", .{ req.url.raw, req.header("host") });
         const domain_hint = extractDomainHint(req);
-        const target_port = self.selectBrowser(domain_hint) orelse {
+        var ip_buf: [64]u8 = undefined;
+        const client_ip = formatClientIp(req.address, &ip_buf);
+        const target_port = self.selectBrowser(domain_hint, req.url.path, client_ip) orelse {
             res.status = 503;
             res.content_type = .TEXT;
             res.body = "No browsers available";
@@ -724,7 +873,9 @@ pub const StatusServer = struct {
     fn handleJsonNew(self: *StatusServer, req: *httpz.Request, res: *httpz.Response) !void {
         std.log.info("[GATEWAY-HTTP] {s} {s} (host: {?s})", .{ @tagName(req.method), req.url.raw, req.header("host") });
         const domain_hint = extractDomainHint(req);
-        const target_port = self.selectBrowser(domain_hint) orelse {
+        var ip_buf: [64]u8 = undefined;
+        const client_ip = formatClientIp(req.address, &ip_buf);
+        const target_port = self.selectBrowser(domain_hint, req.url.path, client_ip) orelse {
             res.status = 503;
             res.content_type = .TEXT;
             res.body = "No browsers available";
@@ -835,7 +986,9 @@ pub const StatusServer = struct {
 
     fn handleJsonProtocol(self: *StatusServer, req: *httpz.Request, res: *httpz.Response) !void {
         const domain_hint = extractDomainHint(req);
-        const target_port = self.selectBrowser(domain_hint) orelse {
+        var ip_buf: [64]u8 = undefined;
+        const client_ip = formatClientIp(req.address, &ip_buf);
+        const target_port = self.selectBrowser(domain_hint, req.url.path, client_ip) orelse {
             res.status = 503;
             res.body = "No browsers available";
             return;
@@ -1010,7 +1163,9 @@ pub const StatusServer = struct {
                 }
             }
 
-            target_port = self.selectBrowser(domain_hint) orelse {
+            var ip_buf: [64]u8 = undefined;
+            const client_ip = formatClientIp(req.address, &ip_buf);
+            target_port = self.selectBrowser(domain_hint, req.url.path, client_ip) orelse {
                 res.status = 503;
                 res.content_type = .TEXT;
                 res.body = "No browsers available";
@@ -1204,9 +1359,9 @@ pub const StatusServer = struct {
         const now = time.getTimestamp();
         const uptime = now - self.start_time;
 
-        var pids: [64]u32 = @splat(0);
-        const max_p = @min(self.cfg.browsers.len, pids.len);
-        for (self.cfg.browsers[0..max_p], 0..) |b, bi| {
+        const pids = try self.allocator.alloc(u32, self.cfg.browsers.len);
+        defer self.allocator.free(pids);
+        for (self.cfg.browsers, 0..) |b, bi| {
             pids[bi] = launcher.getSupervisedPid(self.allocator, b);
         }
 
@@ -1221,11 +1376,15 @@ pub const StatusServer = struct {
             \\  "service": "cdp-sup",
             \\  "status": "ok",
             \\  "uptime_seconds": {d},
-            \\  "lan_ip": "{s}",
+            \\  "lan_ip": "
+        , .{uptime});
+        try appendJsonEscaped(&json_buf, self.allocator, self.cfg.lan_ip);
+        try json_buf.print(self.allocator,
+            \\",
             \\  "gateway_port": {d},
             \\  "browsers_count": {d},
             \\  "browsers": [
-        , .{ uptime, self.cfg.lan_ip, self.cfg.status_port, self.reaper_service.statuses.len });
+        , .{ self.cfg.status_port, self.reaper_service.statuses.len });
 
         for (self.reaper_service.statuses, 0..) |*st, i| {
             const comma = if (i + 1 < self.reaper_service.statuses.len) "," else "";
@@ -1235,9 +1394,11 @@ pub const StatusServer = struct {
             const pid_val: u32 = if (i < pids.len) pids[i] else 0;
             const spawns = launcher.getSpawnCount(st.target_port);
 
+            if (i > 0) try json_buf.appendSlice(self.allocator, "\n");
+            try json_buf.appendSlice(self.allocator, "    {\n      \"name\": \"");
+            try appendJsonEscaped(&json_buf, self.allocator, st.name);
             try json_buf.print(self.allocator,
-                \\    {{
-                \\      "name": "{s}",
+                \\",
                 \\      "listen_port": {d},
                 \\      "target_port": {d},
                 \\      "pid": {d},
@@ -1253,11 +1414,8 @@ pub const StatusServer = struct {
                 \\      "challenge_count": {d},
                 \\      "request_count": {d},
                 \\      "error_count": {d},
-                \\      "product": "{s}",
-                \\      "user_agent": "{s}"
-                \\    }}{s}
+                \\      "product": "
             , .{
-                st.name,
                 st.listen_port,
                 st.target_port,
                 pid_val,
@@ -1273,10 +1431,11 @@ pub const StatusServer = struct {
                 st.challenge_count,
                 st.request_count,
                 st.error_count,
-                st.getProduct(),
-                st.getUserAgent(),
-                comma,
             });
+            try appendJsonEscaped(&json_buf, self.allocator, st.getProduct());
+            try json_buf.appendSlice(self.allocator, "\",\n      \"user_agent\": \"");
+            try appendJsonEscaped(&json_buf, self.allocator, st.getUserAgent());
+            try json_buf.print(self.allocator, "\"\n    }}{s}", .{comma});
         }
 
         try json_buf.appendSlice(self.allocator, "\n  ]\n}\n");
@@ -1303,7 +1462,13 @@ pub const StatusServer = struct {
         self.reaper_service.mutex.lock();
         defer self.reaper_service.mutex.unlock();
 
+        var escaped_name = std.ArrayList(u8).empty;
+        defer escaped_name.deinit(self.allocator);
+
         for (self.reaper_service.statuses) |*st| {
+            escaped_name.clearRetainingCapacity();
+            try appendPromLabelEscaped(&escaped_name, self.allocator, st.name);
+            const bname = escaped_name.items;
             const in_cooldown = if (self.watchdog_service) |wd| wd.isBrowserInCooldown(st.target_port) else false;
             const awaiting_human = now < st.human_hold_until;
             const spawns = launcher.getSpawnCount(st.target_port);
@@ -1321,16 +1486,16 @@ pub const StatusServer = struct {
                 \\cdp_sup_browser_errors_total{{browser="{s}",port="{d}"}} {d}
                 \\
             , .{
-                st.name, st.target_port, @as(u8, if (st.is_healthy) 1 else 0),
-                st.name, st.target_port, @as(u8, if (in_cooldown) 1 else 0),
-                st.name, st.target_port, @as(u8, if (awaiting_human) 1 else 0),
-                st.name, st.target_port, st.tab_count,
-                st.name, st.target_port, ws,
-                st.name, st.target_port, spawns,
-                st.name, st.target_port, st.cull_count,
-                st.name, st.target_port, st.challenge_count,
-                st.name, st.target_port, st.request_count,
-                st.name, st.target_port, st.error_count,
+                bname, st.target_port, @as(u8, if (st.is_healthy) 1 else 0),
+                bname, st.target_port, @as(u8, if (in_cooldown) 1 else 0),
+                bname, st.target_port, @as(u8, if (awaiting_human) 1 else 0),
+                bname, st.target_port, st.tab_count,
+                bname, st.target_port, ws,
+                bname, st.target_port, spawns,
+                bname, st.target_port, st.cull_count,
+                bname, st.target_port, st.challenge_count,
+                bname, st.target_port, st.request_count,
+                bname, st.target_port, st.error_count,
             });
         }
 
@@ -1338,6 +1503,300 @@ pub const StatusServer = struct {
         res.content_type = .TEXT;
         res.headers.add("Access-Control-Allow-Origin", "*");
         res.body = try res.arena.dupe(u8, buf.items);
+    }
+
+    fn handleBlockedJson(self: *StatusServer, req: *httpz.Request, res: *httpz.Response) !void {
+        _ = req;
+        const now = time.getTimestamp();
+        var json_buf = std.ArrayList(u8).empty;
+        defer json_buf.deinit(self.allocator);
+
+        var total_blocked: usize = 0;
+        var browsers_awaiting: usize = 0;
+
+        self.reaper_service.mutex.lock();
+        defer self.reaper_service.mutex.unlock();
+
+        for (self.reaper_service.statuses) |*st| {
+            total_blocked += st.blocked_tabs.items.len;
+            if (now < st.human_hold_until) browsers_awaiting += 1;
+        }
+
+        try json_buf.print(self.allocator,
+            \\{{
+            \\  "service": "cdp-sup",
+            \\  "blocked_count": {d},
+            \\  "browsers_awaiting_human": {d},
+            \\  "blocked_tabs": [
+        , .{ total_blocked, browsers_awaiting });
+
+        var first = true;
+        for (self.reaper_service.statuses) |*st| {
+            const awaiting_human = now < st.human_hold_until;
+            const hold_rem: i64 = if (awaiting_human) (st.human_hold_until - now) else 0;
+            for (st.blocked_tabs.items) |bt| {
+                const age: i64 = @max(0, now - bt.detected_at);
+                if (!first) {
+                    try json_buf.appendSlice(self.allocator, ",");
+                }
+                first = false;
+                try json_buf.appendSlice(self.allocator, "\n    {\n      \"browser\": \"");
+                try appendJsonEscaped(&json_buf, self.allocator, st.name);
+                try json_buf.print(self.allocator, "\",\n      \"target_port\": {d},\n      \"tab_id\": \"", .{st.target_port});
+                try appendJsonEscaped(&json_buf, self.allocator, bt.id);
+                try json_buf.appendSlice(self.allocator, "\",\n      \"challenge\": \"");
+                try appendJsonEscaped(&json_buf, self.allocator, bt.challenge);
+                try json_buf.appendSlice(self.allocator, "\",\n      \"title\": \"");
+                try appendJsonEscaped(&json_buf, self.allocator, bt.title);
+                try json_buf.appendSlice(self.allocator, "\",\n      \"url\": \"");
+                try appendJsonEscaped(&json_buf, self.allocator, bt.url);
+                try json_buf.print(self.allocator,
+                    \\",
+                    \\      "detected_at": {d},
+                    \\      "age_seconds": {d},
+                    \\      "awaiting_human": {},
+                    \\      "human_hold_remaining_seconds": {d}
+                    \\    }}
+                , .{ bt.detected_at, age, awaiting_human, hold_rem });
+            }
+        }
+
+        try json_buf.appendSlice(self.allocator, "\n  ]\n}\n");
+        res.status = 200;
+        res.content_type = .JSON;
+        res.headers.add("Access-Control-Allow-Origin", "*");
+        res.body = try res.arena.dupe(u8, json_buf.items);
+    }
+
+    fn handleBlocked(self: *StatusServer, req: *httpz.Request, res: *httpz.Response) !void {
+        const query = req.query() catch null;
+        if (query) |q| {
+            if (q.get("format")) |fmt| {
+                if (std.mem.eql(u8, fmt, "json")) {
+                    return self.handleBlockedJson(req, res);
+                }
+            }
+        }
+
+        const now = time.getTimestamp();
+        var html_buf = std.ArrayList(u8).empty;
+        defer html_buf.deinit(self.allocator);
+
+        var total_blocked: usize = 0;
+        var browsers_awaiting: usize = 0;
+
+        self.reaper_service.mutex.lock();
+        defer self.reaper_service.mutex.unlock();
+
+        for (self.reaper_service.statuses) |*st| {
+            total_blocked += st.blocked_tabs.items.len;
+            if (now < st.human_hold_until) browsers_awaiting += 1;
+        }
+
+        try html_buf.print(self.allocator,
+            \\<!doctype html>
+            \\<html lang="en">
+            \\<head>
+            \\<meta charset="utf-8">
+            \\<meta name="viewport" content="width=device-width,initial-scale=1">
+            \\<title>cdp-sup :: Blocked Tabs ({d})</title>
+            \\<style>
+            \\  :root {{ color-scheme: dark light; --bg: #0f141a; --card: #171e27; --border: #283444; --text: #e6edf3; --muted: #8b9bb0; --accent: #3b82f6; --warn: #f59e0b; --danger: #ef4444; --ok: #22c55e; }}
+            \\  body {{ margin: 0; padding: 24px; font: 14px/1.5 system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }}
+            \\  .wrap {{ max-width: 1200px; margin: 0 auto; }}
+            \\  .hdr {{ display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 18px; }}
+            \\  h1 {{ margin: 0; font-size: 20px; }}
+            \\  .stats {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }}
+            \\  .pill {{ background: var(--card); border: 1px solid var(--border); border-radius: 999px; padding: 5px 12px; font-size: 13px; }}
+            \\  .pill strong {{ font-variant-numeric: tabular-nums; }}
+            \\  .controls {{ display: flex; gap: 8px; align-items: center; }}
+            \\  button, a.btn {{ background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; cursor: pointer; font-size: 12px; text-decoration: none; }}
+            \\  button:hover, a.btn:hover {{ border-color: var(--accent); }}
+            \\  button.warn {{ border-color: var(--warn); color: var(--warn); }}
+            \\  button.danger {{ border-color: var(--danger); color: var(--danger); }}
+            \\  .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }}
+            \\  table {{ width: 100%; border-collapse: collapse; }}
+            \\  th, td {{ text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }}
+            \\  th {{ font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }}
+            \\  tr:last-child td {{ border-bottom: 0; }}
+            \\  .badge {{ display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #2b2111; color: var(--warn); border: 1px solid #594119; }}
+            \\  .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }}
+            \\  .url {{ max-width: 420px; word-break: break-all; color: #7db4ff; }}
+            \\  .actions {{ display: flex; flex-wrap: wrap; gap: 6px; }}
+            \\  .empty {{ padding: 28px; text-align: center; color: var(--muted); }}
+            \\  .muted {{ color: var(--muted); font-size: 12px; }}
+            \\</style>
+            \\</head>
+            \\<body>
+            \\<div class="wrap">
+            \\  <div class="hdr">
+            \\    <div>
+            \\      <h1>cdp-sup :: Active Blocked Tabs</h1>
+            \\      <div class="muted">Live challenge tracker &middot; <a id="status-link" class="url" href="status">status</a> &middot; <a id="json-link" class="url" href="blocked.json">blocked.json</a></div>
+            \\    </div>
+            \\    <div class="stats">
+            \\      <span class="pill">Blocked Tabs: <strong id="blocked-count">{d}</strong></span>
+            \\      <span class="pill">Awaiting Human: <strong id="awaiting-count">{d}</strong></span>
+            \\      <div class="controls">
+            \\        <button type="button" onclick="refreshNow()">Refresh</button>
+            \\        <button type="button" id="auto-btn" onclick="toggleAuto()">Auto: ON (5s)</button>
+            \\      </div>
+            \\    </div>
+            \\  </div>
+            \\  <div class="card">
+            \\    <table>
+            \\      <thead>
+            \\        <tr>
+            \\          <th>Browser</th>
+            \\          <th>Challenge</th>
+            \\          <th>Title</th>
+            \\          <th>Page URL</th>
+            \\          <th>Age</th>
+            \\          <th>Actions</th>
+            \\        </tr>
+            \\      </thead>
+            \\      <tbody id="rows">
+        , .{ total_blocked, total_blocked, browsers_awaiting });
+
+        if (total_blocked == 0) {
+            try html_buf.appendSlice(self.allocator,
+                \\        <tr><td colspan="6" class="empty">No active blocked tabs.</td></tr>
+                \\
+            );
+        } else {
+            for (self.reaper_service.statuses) |*st| {
+                const awaiting_human = now < st.human_hold_until;
+                const hold_rem: i64 = if (awaiting_human) (st.human_hold_until - now) else 0;
+                for (st.blocked_tabs.items) |bt| {
+                    const age: i64 = @max(0, now - bt.detected_at);
+                    try html_buf.appendSlice(self.allocator, "        <tr>\n          <td><strong>");
+                    try appendHtmlEscaped(&html_buf, self.allocator, st.name);
+                    try html_buf.print(self.allocator, "</strong> <span class=\"muted\">:{d}</span>", .{st.target_port});
+                    if (awaiting_human) {
+                        try html_buf.print(self.allocator, "<br><span class=\"badge\">hold {d}s</span>", .{hold_rem});
+                    }
+                    try html_buf.appendSlice(self.allocator, "</td>\n          <td><span class=\"badge\">");
+                    try appendHtmlEscaped(&html_buf, self.allocator, bt.challenge);
+                    try html_buf.appendSlice(self.allocator, "</span></td>\n          <td>");
+                    try appendHtmlEscaped(&html_buf, self.allocator, bt.title);
+                    try html_buf.appendSlice(self.allocator, "</td>\n          <td class=\"mono\">");
+                    if (std.mem.startsWith(u8, bt.url, "http://") or std.mem.startsWith(u8, bt.url, "https://")) {
+                        try html_buf.appendSlice(self.allocator, "<a class=\"url\" target=\"_blank\" rel=\"noopener noreferrer\" href=\"");
+                        try appendHtmlEscaped(&html_buf, self.allocator, bt.url);
+                        try html_buf.appendSlice(self.allocator, "\">");
+                        try appendHtmlEscaped(&html_buf, self.allocator, bt.url);
+                        try html_buf.appendSlice(self.allocator, "</a>");
+                    } else {
+                        try appendHtmlEscaped(&html_buf, self.allocator, bt.url);
+                    }
+                    try html_buf.print(self.allocator, "</td>\n          <td class=\"mono\">{d}s</td>\n          <td><div class=\"actions\">", .{age});
+
+                    try html_buf.appendSlice(self.allocator, "<button type=\"button\" data-act=\"activate\" data-id=\"");
+                    try appendHtmlEscaped(&html_buf, self.allocator, bt.id);
+                    try html_buf.appendSlice(self.allocator, "\" onclick=\"doAction(this)\">Focus</button>");
+
+                    try html_buf.appendSlice(self.allocator, "<button type=\"button\" class=\"warn\" data-act=\"close\" data-id=\"");
+                    try appendHtmlEscaped(&html_buf, self.allocator, bt.id);
+                    try html_buf.appendSlice(self.allocator, "\" onclick=\"doAction(this)\">Close Tab</button>");
+
+                    try html_buf.appendSlice(self.allocator, "<button type=\"button\" data-act=\"resolve\" data-browser=\"");
+                    try appendHtmlEscaped(&html_buf, self.allocator, st.name);
+                    try html_buf.appendSlice(self.allocator, "\" onclick=\"doAction(this)\">Resolve</button>");
+
+                    try html_buf.appendSlice(self.allocator, "<button type=\"button\" class=\"danger\" data-act=\"rotate\" data-browser=\"");
+                    try appendHtmlEscaped(&html_buf, self.allocator, st.name);
+                    try html_buf.appendSlice(self.allocator, "\" onclick=\"doAction(this)\">Rotate</button>");
+
+                    try html_buf.appendSlice(self.allocator, "</div></td>\n        </tr>\n");
+                }
+            }
+        }
+
+        try html_buf.appendSlice(self.allocator,
+            \\      </tbody>
+            \\    </table>
+            \\  </div>
+            \\</div>
+            \\<script>
+            \\let autoOn = true;
+            \\const basePath = window.location.pathname.replace(/\/(blocked|challenges)\/?$/, '');
+            \\function apiUrl(rel) {
+            \\  const p = (basePath === '/' ? '' : basePath) + '/' + rel.replace(/^\/+/, '');
+            \\  return p;
+            \\}
+            \\document.getElementById('status-link').href = apiUrl('status');
+            \\document.getElementById('json-link').href = apiUrl('blocked.json');
+            \\function esc(s) {
+            \\  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+            \\}
+            \\function fmtAge(sec) {
+            \\  if (sec < 60) return sec + 's';
+            \\  const m = Math.floor(sec / 60), s = sec % 60;
+            \\  return m + 'm ' + s + 's';
+            \\}
+            \\function render(data) {
+            \\  document.getElementById('blocked-count').textContent = data.blocked_count;
+            \\  document.getElementById('awaiting-count').textContent = data.browsers_awaiting_human;
+            \\  document.title = 'cdp-sup :: Blocked Tabs (' + data.blocked_count + ')';
+            \\  const tbody = document.getElementById('rows');
+            \\  const tabs = data.blocked_tabs || [];
+            \\  if (!tabs.length) {
+            \\    tbody.innerHTML = '<tr><td colspan="6" class="empty">No active blocked tabs.</td></tr>';
+            \\    return;
+            \\  }
+            \\  tbody.innerHTML = tabs.map(t => {
+            \\    const urlHtml = /^https?:\/\//i.test(t.url)
+            \\      ? `<a class="url" target="_blank" rel="noopener noreferrer" href="${esc(t.url)}">${esc(t.url)}</a>`
+            \\      : esc(t.url);
+            \\    const holdHtml = t.awaiting_human ? `<br><span class="badge">hold ${t.human_hold_remaining_seconds}s</span>` : '';
+            \\    return `<tr>` +
+            \\      `<td><strong>${esc(t.browser)}</strong> <span class="muted">:${t.target_port}</span>${holdHtml}</td>` +
+            \\      `<td><span class="badge">${esc(t.challenge)}</span></td>` +
+            \\      `<td>${esc(t.title)}</td>` +
+            \\      `<td class="mono">${urlHtml}</td>` +
+            \\      `<td class="mono">${fmtAge(t.age_seconds)}</td>` +
+            \\      `<td><div class="actions">` +
+            \\        `<button type="button" data-act="activate" data-id="${esc(t.tab_id)}" onclick="doAction(this)">Focus</button>` +
+            \\        `<button type="button" class="warn" data-act="close" data-id="${esc(t.tab_id)}" onclick="doAction(this)">Close Tab</button>` +
+            \\        `<button type="button" data-act="resolve" data-browser="${esc(t.browser)}" onclick="doAction(this)">Resolve</button>` +
+            \\        `<button type="button" class="danger" data-act="rotate" data-browser="${esc(t.browser)}" onclick="doAction(this)">Rotate</button>` +
+            \\      `</div></td></tr>`;
+            \\  }).join('');
+            \\}
+            \\async function refreshNow() {
+            \\  try {
+            \\    const r = await fetch(apiUrl('blocked.json'), { cache: 'no-store' });
+            \\    if (r.ok) render(await r.json());
+            \\  } catch (_) {}
+            \\}
+            \\async function doAction(btn) {
+            \\  const act = btn.dataset.act;
+            \\  const id = btn.dataset.id || '';
+            \\  const browser = btn.dataset.browser || '';
+            \\  btn.disabled = true;
+            \\  try {
+            \\    if (act === 'activate') await fetch(apiUrl('json/activate/' + encodeURIComponent(id)));
+            \\    else if (act === 'close') await fetch(apiUrl('json/close/' + encodeURIComponent(id)), { method: 'POST' });
+            \\    else if (act === 'resolve') await fetch(apiUrl('resolve?browser=' + encodeURIComponent(browser)), { method: 'POST' });
+            \\    else if (act === 'rotate') await fetch(apiUrl('rotate?browser=' + encodeURIComponent(browser) + '&restart=true'), { method: 'POST' });
+            \\  } finally {
+            \\    setTimeout(refreshNow, 300);
+            \\  }
+            \\}
+            \\function toggleAuto() {
+            \\  autoOn = !autoOn;
+            \\  document.getElementById('auto-btn').textContent = autoOn ? 'Auto: ON (5s)' : 'Auto: OFF';
+            \\}
+            \\setInterval(() => { if (autoOn) refreshNow(); }, 5000);
+            \\</script>
+            \\</body>
+            \\</html>
+            \\
+        );
+
+        res.status = 200;
+        res.content_type = .HTML;
+        res.body = try res.arena.dupe(u8, html_buf.items);
     }
 
     fn handleResolve(self: *StatusServer, req: *httpz.Request, res: *httpz.Response) !void {
@@ -1403,9 +1862,9 @@ pub const StatusServer = struct {
 
         var json_buf = std.ArrayList(u8).empty;
         defer json_buf.deinit(self.allocator);
-        try json_buf.print(self.allocator,
-            \\{{"status":"ok","browser":"{s}","action":"{s}","awaiting_human":{}}}
-        , .{ b_name, @tagName(action), awaiting_human });
+        try json_buf.appendSlice(self.allocator, "{\"status\":\"ok\",\"browser\":\"");
+        try appendJsonEscaped(&json_buf, self.allocator, b_name);
+        try json_buf.print(self.allocator, "\",\"action\":\"{s}\",\"awaiting_human\":{}}}", .{ @tagName(action), awaiting_human });
 
         res.status = 200;
         res.content_type = .JSON;
@@ -1474,7 +1933,9 @@ pub const StatusServer = struct {
             }
         }
 
-        const next_port = self.selectBrowser(null);
+        var ip_buf: [64]u8 = undefined;
+        const client_ip = formatClientIp(req.address, &ip_buf);
+        const next_port = self.selectBrowser(null, req.url.path, client_ip);
         var next_name: ?[]const u8 = null;
         if (next_port) |np| {
             for (self.cfg.browsers) |b| {
@@ -1489,26 +1950,15 @@ pub const StatusServer = struct {
         defer json_buf.deinit(self.allocator);
 
         if (next_name) |nn| {
-            try json_buf.print(self.allocator,
-                \\{{
-                \\  "status": "rotated",
-                \\  "rotated_browser": "{s}",
-                \\  "cooldown_seconds": {d},
-                \\  "next_browser": "{s}",
-                \\  "next_port": {d},
-                \\  "gateway_port": {d}
-                \\}}
-            , .{ rotated_name, cooldown_seconds, nn, next_port.?, self.cfg.status_port });
+            try json_buf.appendSlice(self.allocator, "{\n  \"status\": \"rotated\",\n  \"rotated_browser\": \"");
+            try appendJsonEscaped(&json_buf, self.allocator, rotated_name);
+            try json_buf.print(self.allocator, "\",\n  \"cooldown_seconds\": {d},\n  \"next_browser\": \"", .{cooldown_seconds});
+            try appendJsonEscaped(&json_buf, self.allocator, nn);
+            try json_buf.print(self.allocator, "\",\n  \"next_port\": {d},\n  \"gateway_port\": {d}\n}}", .{ next_port.?, self.cfg.status_port });
         } else {
-            try json_buf.print(self.allocator,
-                \\{{
-                \\  "status": "warning",
-                \\  "rotated_browser": "{s}",
-                \\  "cooldown_seconds": {d},
-                \\  "next_browser": null,
-                \\  "message": "All other browsers are offline or cooling down"
-                \\}}
-            , .{ rotated_name, cooldown_seconds });
+            try json_buf.appendSlice(self.allocator, "{\n  \"status\": \"warning\",\n  \"rotated_browser\": \"");
+            try appendJsonEscaped(&json_buf, self.allocator, rotated_name);
+            try json_buf.print(self.allocator, "\",\n  \"cooldown_seconds\": {d},\n  \"next_browser\": null,\n  \"message\": \"All other browsers are offline or cooling down\"\n}}", .{cooldown_seconds});
         }
 
         std.log.info("[GATEWAY] Rotated browser '{s}' (cooldown: {d}s). Next active engine: {s}", .{
@@ -1562,7 +2012,7 @@ pub const StatusServer = struct {
             const is_running = st_healthy or launcher.isBrowserHealthy(self.allocator, b.target_host, b.target_port);
             if (!is_running) continue;
 
-            if (!force and (st_tabs > 1 or st_non_blank > 0 or st_ws > 0 or now < st_human_hold)) continue;
+            if (!force and (st_tabs > self.cfg.reaper.keep_minimum_tabs or st_non_blank > 0 or st_ws > 0 or now < st_human_hold)) continue;
 
             if (idle_threshold > 0 and st_last_active > 0 and (now - st_last_active < idle_threshold)) {
                 continue;
@@ -1579,7 +2029,9 @@ pub const StatusServer = struct {
 
                 if (!first) try json_buf.append(self.allocator, ',');
                 first = false;
-                try json_buf.print(self.allocator, "\"{s}\"", .{b.name});
+                try json_buf.append(self.allocator, '"');
+                try appendJsonEscaped(&json_buf, self.allocator, b.name);
+                try json_buf.append(self.allocator, '"');
             } else if (self.watchdog_service) |wd| {
                 wd.setBrowserDesired(b.target_port, true);
             }

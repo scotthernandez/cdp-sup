@@ -74,21 +74,22 @@ jobs:
           CI_CHROME_BIN: ${{ steps.chrome.outputs.bin }}
         run: |
           cat > /tmp/ci_cdp_sup_config.js <<'EOF'
-          function configure_browsers(configured, ctx) {
-            return [{
-              name: "ci-chrome",
-              target_port: 9222,
-              listen_port: 9222,
-              executable: env("CI_CHROME_BIN"),
-              user_data_dir: "/tmp/ci-cdp-profile",
-              flags: [
-                "--headless=new",
-                "--no-sandbox",
-                "--disable-gpu",
-                "--disable-dev-shm-usage"
-              ],
-              enabled: true
-            }];
+          function configure() {
+            return {
+              browsers: [{
+                name: "ci-chrome",
+                target_port: 9222,
+                executable: env("CI_CHROME_BIN"),
+                user_data_dir: "/tmp/ci-cdp-profile",
+                flags: [
+                  "--headless=new",
+                  "--no-sandbox",
+                  "--disable-gpu",
+                  "--disable-dev-shm-usage"
+                ],
+                enabled: true
+              }]
+            };
           }
           EOF
 

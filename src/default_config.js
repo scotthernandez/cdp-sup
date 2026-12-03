@@ -4,19 +4,22 @@
 // This file can be customized. Run `cdp-sup --init` to generate a copy.
 //
 // Available Hooks:
-//   1. configure_browsers(configured, ctx) - Topology & executable enrichment
-//   2. route(ctx)                          - Session routing & automatic failover
-//   3. on_challenge(ctx)                   - Anti-bot / CAPTCHA sentinel reaction
-//   4. should_reap(ctx)                    - Tab hygiene decision
-//   5. init_browser(ctx)                   - Process startup arguments and flags
-//   6. test(assert)                        - Custom dry-run validation assertions
+//   1. configure(cfg)              - Supervisor settings & browser pool topology (chainable across files)
+//   2. route(ctx)                  - Session routing & automatic failover
+//   3. on_challenge(ctx)           - Anti-bot / CAPTCHA sentinel reaction
+//   4. on_challenge_resolved(ctx)  - Challenge / human-hold cleared notification
+//   5. should_reap(ctx)            - Tab hygiene decision
+//   6. init_browser(ctx)           - Process startup arguments and flags
+//   7. test(assert)                - Custom dry-run validation assertions (chainable across files)
 //
 // Built-in Utilities:
 //   - env(key) / process.env[key]  - Access environment variables
 //   - sleep(ms)                    - Millisecond delay
 //   - fetch(url, options)          - HTTP requests (sync or { async: true })
 //   - exec(cmd, args)              - Subprocess execution
-//   - console.log/warn/error       - Host-bridged logging
+//   - findBrowser(name)            - Locate installed Chromium-family executable
+//   - discoverBrowsers()           - Auto-discover installed browsers
+//   - console.log/warn/error       - Host-bridged logging (stderr + --log-file)
 // ==============================================================================
 
 /**
@@ -112,6 +115,7 @@ function notifyChallenge(ctx) {
     title ? `Title: ${title}` : '',
     tabUrl ? `Page: ${tabUrl}` : '',
     uiUrl ? `UI: ${uiUrl}` : '',
+    pubUrl ? `Blocked: ${pubUrl}/blocked` : '',
     pubUrl ? `Resolve: ${pubUrl}/resolve?browser=${encodeURIComponent(bName)}` : '',
     pubUrl ? `Rotate: ${pubUrl}/rotate?browser=${encodeURIComponent(bName)}&restart=true` : ''
   ].filter(Boolean);
@@ -356,75 +360,29 @@ function findBrowser(name) {
 }
 
 /**
- * 0. BROWSER TOPOLOGY & ENRICHMENT HOOK
+ * 0. SUPERVISOR & BROWSER CONFIGURATION HOOK
  *
- * Invoked on startup to finalize the browser inventory.
- * Receives any browsers defined in config.json and host context (base_port, bind_address, lan_ip).
+ * Invoked on startup before port allocation and process spawning.
+ * Receives accumulated defaults/previous-file settings and returns any overrides.
+ * Omit `browsers` (or call `discoverBrowsers()`) to auto-discover installed engines.
  *
- * Default behavior:
- *   - If config.json specified browsers: enrich 'auto' executables, keep them, do not add extra.
- *   - If zero-config (no browsers configured): discover and register all installed browsers.
+ * Supported return fields (all optional):
+ *   - bind_address, lan_ip, status_port, base_port, log_file
+ *   - watchdog: { enabled, interval_seconds, auto_restart, max_consecutive_failures, cooldown_seconds, lazy, idle_timeout_seconds }
+ *   - reaper:   { enabled, interval_seconds, keep_minimum_tabs, blank_tab_grace_seconds, orphan_tab_grace_seconds }
+ *   - browsers: [{ name, target_port?, executable?, user_data_dir?, flags?, enabled? }]
  *
- * @param {Array<Object>} configured - Configured browsers from config.json (or [] if none)
- * @param {Object} ctx - { base_port: number, bind_address: string, lan_ip: string }
- * @returns {Array<Object>} Final list of browser objects
+ * @param {Object} cfg - Accumulated configuration defaults
+ * @returns {Object} Partial configuration overrides
  */
-function configure_browsers(configured, ctx) {
-  // Case 1: config.json already defined browsers -> enrich and respect them
-  if (Array.isArray(configured) && configured.length > 0) {
-    return configured.map(b => {
-      const exe = (b.executable && b.executable !== 'auto') ? b.executable : findBrowser(b.name);
-      return {
-        name: b.name,
-        target_port: b.target_port || 0,
-        executable: exe || 'auto',
-        user_data_dir: b.user_data_dir || `./data/${b.name}`,
-        flags: b.flags || [
-          '--disable-blink-features=AutomationControlled',
-          '--no-first-run',
-          '--no-default-browser-check'
-        ],
-        enabled: b.enabled !== false
-      };
-    });
-  }
-
-  // Case 2: Zero-config mode -> discover all installed browsers on this host
-  const supported = ['chrome', 'edge', 'brave', 'chromium', 'vivaldi', 'opera', 'arc', 'thorium'];
-  const discovered = [];
-
-  for (let i = 0; i < supported.length; i++) {
-    const name = supported[i];
-    const exe = findBrowser(name);
-    if (exe) {
-      discovered.push({
-        name: name,
-        target_port: 0, // Auto-allocated sequentially from base_port
-        executable: exe,
-        user_data_dir: `./data/${name}`,
-        flags: [
-          '--disable-blink-features=AutomationControlled',
-          '--no-first-run',
-          '--no-default-browser-check'
-        ],
-        enabled: true
-      });
-    }
-  }
-
-  // Fallback if none found on host: default placeholder Chrome
-  if (discovered.length === 0) {
-    discovered.push({
-      name: 'chrome',
-      target_port: 0,
-      executable: 'auto',
-      user_data_dir: './data/chrome',
-      flags: ['--no-first-run', '--no-default-browser-check'],
-      enabled: true
-    });
-  }
-
-  return discovered;
+function configure(cfg) {
+  return {
+    // bind_address: '127.0.0.1',
+    // status_port: 9220,
+    // base_port: 9222,
+    // watchdog: { idle_timeout_seconds: 300 },
+    browsers: discoverBrowsers(),
+  };
 }
 
 /**
@@ -452,11 +410,6 @@ function init_browser(ctx) {
       '--no-default-browser-check'
     ]
   };
-}
-
-// Backward-compatibility alias
-function on_launch(ctx) {
-  return init_browser(ctx);
 }
 
 /**
@@ -530,14 +483,23 @@ function test(assert) {
   assert.equal(typeof fs.existsSync, 'function', 'fs.existsSync must be function');
   assert.equal(typeof fileExists, 'function', 'fileExists must be function');
   assert.equal(typeof findBrowser, 'function', 'findBrowser must be function');
-  assert.equal(typeof configure_browsers, 'function', 'configure_browsers must be function');
+  assert.equal(typeof discoverBrowsers, 'function', 'discoverBrowsers must be function');
+  assert.equal(typeof configure, 'function', 'configure must be function');
   assert.equal(typeof init_browser, 'function', 'init_browser must be function');
 
-  // Test 7: configure_browsers combining static config and discovery
-  const zeroConfig = configure_browsers([], { base_port: 9222 });
-  assert.ok(Array.isArray(zeroConfig) && zeroConfig.length >= 1, 'zero-config must return at least 1 browser');
+  // Test 7: configure() and discoverBrowsers() return valid defaults
+  const zeroConfig = discoverBrowsers();
+  assert.ok(Array.isArray(zeroConfig) && zeroConfig.length >= 1, 'discoverBrowsers must return at least 1 browser');
 
-  const withConfig = configure_browsers([{ name: 'custom', target_port: 9999, executable: 'auto' }], { base_port: 9222 });
-  assert.equal(withConfig.length, 1, 'configured browsers must not be augmented with unconfigured browsers by default');
-  assert.equal(withConfig[0].name, 'custom', 'configured browser name must match');
+  const cfgRes = configure();
+  assert.ok(cfgRes && Array.isArray(cfgRes.browsers) && cfgRes.browsers.length >= 1, 'configure() must return browsers');
+  assert.equal(cfgRes.status_port, 9220, 'default status_port must be 9220');
+  assert.equal(cfgRes.base_port, 9222, 'default base_port must be 9222');
+
+  // Test 8: Extended engine discovery lookups do not throw
+  const extraEngines = ['vivaldi', 'opera', 'arc', 'thorium'];
+  for (let i = 0; i < extraEngines.length; i++) {
+    const res = findBrowser(extraEngines[i]);
+    assert.ok(res === null || typeof res === 'string', 'findBrowser must return string or null for ' + extraEngines[i]);
+  }
 }

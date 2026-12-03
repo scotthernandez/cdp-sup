@@ -12,3 +12,4 @@ package-lock.json
 config.js
 .env
 .env.*
+AGENTS.local.md

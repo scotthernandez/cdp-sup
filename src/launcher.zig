@@ -127,23 +127,21 @@ pub fn resolveUserDataDir(allocator: std.mem.Allocator, raw_path: []const u8) ![
         return try allocator.dupe(u8, ".");
     }
 
-    var buf: [4096:0]u8 = undefined;
-    if (raw_path.len >= buf.len) return try allocator.dupe(u8, raw_path);
-    @memcpy(buf[0..raw_path.len], raw_path);
-    buf[raw_path.len] = 0;
+    const io_instance = if (builtin.is_test) std.testing.io else main.io;
+    std.Io.Dir.cwd().createDirPath(io_instance, raw_path) catch {};
 
     if (builtin.os.tag == .windows) {
-        _ = win_k32.CreateDirectoryA("data", null);
-        _ = win_k32.CreateDirectoryA(&buf, null);
+        var buf: [4096:0]u8 = undefined;
+        if (raw_path.len < buf.len) {
+            @memcpy(buf[0..raw_path.len], raw_path);
+            buf[raw_path.len] = 0;
 
-        var full_buf: [4096]u8 = undefined;
-        const len = win_k32.GetFullPathNameA(&buf, full_buf.len, &full_buf, null);
-        if (len > 0 and len < full_buf.len) {
-            return try allocator.dupe(u8, full_buf[0..len]);
+            var full_buf: [4096]u8 = undefined;
+            const len = win_k32.GetFullPathNameA(&buf, full_buf.len, &full_buf, null);
+            if (len > 0 and len < full_buf.len) {
+                return try allocator.dupe(u8, full_buf[0..len]);
+            }
         }
-    } else {
-        _ = std.c.mkdir("data", 0o755);
-        _ = std.c.mkdir(&buf, 0o755);
     }
 
     return try allocator.dupe(u8, raw_path);
@@ -213,22 +211,22 @@ fn terminateSupervisedPid(pid: u32) void {
     }
 }
 
-pub fn writePidFile(allocator: std.mem.Allocator, data_dir: []const u8, pid: u32) void {
+pub fn writePidFile(allocator: std.mem.Allocator, data_dir: []const u8, pid: u32) bool {
     _ = allocator;
     var path_buf: [1024]u8 = undefined;
-    const pid_path = std.fmt.bufPrint(&path_buf, "{s}/cdp-sup.pid", .{data_dir}) catch return;
+    const pid_path = std.fmt.bufPrint(&path_buf, "{s}/cdp-sup.pid", .{data_dir}) catch return false;
 
     var buf: [1024:0]u8 = undefined;
-    if (pid_path.len >= buf.len) return;
+    if (pid_path.len >= buf.len) return false;
     @memcpy(buf[0..pid_path.len], pid_path);
     buf[pid_path.len] = 0;
 
-    const f = std.c.fopen(&buf, "wb") orelse return;
+    const f = std.c.fopen(&buf, "wb") orelse return false;
     defer _ = std.c.fclose(f);
 
     var pid_str_buf: [32]u8 = undefined;
-    const pid_str = std.fmt.bufPrint(&pid_str_buf, "{d}\n", .{pid}) catch return;
-    _ = std.c.fwrite(pid_str.ptr, 1, pid_str.len, f);
+    const pid_str = std.fmt.bufPrint(&pid_str_buf, "{d}\n", .{pid}) catch return false;
+    return std.c.fwrite(pid_str.ptr, 1, pid_str.len, f) == pid_str.len;
 }
 
 pub fn readPidFile(allocator: std.mem.Allocator, data_dir: []const u8) ?u32 {
@@ -340,6 +338,36 @@ fn hasFlagPrefix(args: []const []const u8, prefix: []const u8) bool {
     return false;
 }
 
+pub fn appendWindowsQuotedArg(cmdline: *std.ArrayList(u8), allocator: std.mem.Allocator, arg: []const u8) !void {
+    const needs_quotes = arg.len == 0 or std.mem.indexOfAny(u8, arg, " \t\"") != null;
+    if (!needs_quotes) {
+        try cmdline.appendSlice(allocator, arg);
+        return;
+    }
+
+    try cmdline.append(allocator, '"');
+    var backslashes: usize = 0;
+    for (arg) |ch| {
+        if (ch == '\\') {
+            backslashes += 1;
+        } else if (ch == '"') {
+            try cmdline.appendNTimes(allocator, '\\', backslashes * 2 + 1);
+            try cmdline.append(allocator, '"');
+            backslashes = 0;
+        } else {
+            if (backslashes > 0) {
+                try cmdline.appendNTimes(allocator, '\\', backslashes);
+                backslashes = 0;
+            }
+            try cmdline.append(allocator, ch);
+        }
+    }
+    if (backslashes > 0) {
+        try cmdline.appendNTimes(allocator, '\\', backslashes * 2);
+    }
+    try cmdline.append(allocator, '"');
+}
+
 pub fn launchBrowser(
     allocator: std.mem.Allocator,
     b_conf: config.BrowserConfig,
@@ -352,7 +380,7 @@ pub fn launchBrowser(
     var launch_res: script.LaunchResult = .{};
     if (s_engine) |se| {
         launch_res = se.evalLaunch(allocator, b_conf.name, b_conf.target_port, resolved_data_dir, is_restart) catch |err| blk: {
-            std.log.warn("[LAUNCHER] on_launch hook failed for {s}: {any}; using defaults", .{ b_conf.name, err });
+            std.log.warn("[LAUNCHER] init_browser hook failed for {s}: {any}; using defaults", .{ b_conf.name, err });
             break :blk .{};
         };
     }
@@ -364,11 +392,14 @@ pub fn launchBrowser(
     } else if (launch_res.executable) |hook_exe| {
         exe_path = hook_exe;
     } else {
-        std.log.err("[LAUNCHER] Could not resolve executable for browser '{s}'. Return it from init_browser() in config.js or set in config.json", .{b_conf.name});
+        std.log.err("[LAUNCHER] Could not resolve executable for browser '{s}'. Return it from init_browser() in config.js", .{b_conf.name});
         return error.ExecutableNotFound;
     }
 
-    const final_data_dir = if (launch_res.user_data_dir) |dir| dir else resolved_data_dir;
+    const final_data_dir = if (launch_res.user_data_dir) |dir| blk: {
+        break :blk try resolveUserDataDir(allocator, dir);
+    } else resolved_data_dir;
+    defer if (launch_res.user_data_dir != null) allocator.free(final_data_dir);
 
     var port_buf: [32]u8 = undefined;
     const port_arg = try std.fmt.bufPrint(&port_buf, "--remote-debugging-port={d}", .{b_conf.target_port});
@@ -381,7 +412,6 @@ pub fn launchBrowser(
 
     try argv.append(allocator, exe_path);
     try appendUniqueArg(&argv, allocator, port_arg);
-    try appendUniqueArg(&argv, allocator, "--remote-debugging-address=0.0.0.0");
     try appendUniqueArg(&argv, allocator, "--remote-allow-origins=*");
     try appendUniqueArg(&argv, allocator, data_dir_arg);
 
@@ -396,6 +426,10 @@ pub fn launchBrowser(
 
     for (b_conf.extra_args) |arg| {
         try appendUniqueArg(&argv, allocator, arg);
+    }
+
+    if (!hasFlagPrefix(argv.items, "--remote-debugging-address=")) {
+        try appendUniqueArg(&argv, allocator, "--remote-debugging-address=127.0.0.1");
     }
 
     // Prevent session-crashed bubbles and background renderer throttling/discarding
@@ -421,10 +455,7 @@ pub fn launchBrowser(
 
         for (argv.items, 0..) |arg, arg_i| {
             if (arg_i > 0) try cmdline.append(allocator, ' ');
-            const needs_quotes = std.mem.indexOf(u8, arg, " ") != null;
-            if (needs_quotes) try cmdline.append(allocator, '"');
-            try cmdline.appendSlice(allocator, arg);
-            if (needs_quotes) try cmdline.append(allocator, '"');
+            try appendWindowsQuotedArg(&cmdline, allocator, arg);
         }
         try cmdline.append(allocator, 0);
 
@@ -478,8 +509,11 @@ pub fn launchBrowser(
         _ = win_k32.CloseHandle(pi.hThread);
         _ = win_k32.CloseHandle(pi.hProcess);
 
-        writePidFile(allocator, final_data_dir, pid);
-        std.log.info("[LAUNCHER] Recorded detached PID {d} for {s} in {s}/cdp-sup.pid", .{ pid, b_conf.name, final_data_dir });
+        if (writePidFile(allocator, final_data_dir, pid)) {
+            std.log.info("[LAUNCHER] Recorded detached PID {d} for {s} in {s}/cdp-sup.pid", .{ pid, b_conf.name, final_data_dir });
+        } else {
+            std.log.warn("[LAUNCHER] Failed to write cdp-sup.pid for {s} (PID {d}) in {s}", .{ b_conf.name, pid, final_data_dir });
+        }
     } else {
         var child = std.process.spawn(main.io, .{
             .argv = argv.items,
@@ -489,8 +523,11 @@ pub fn launchBrowser(
         };
 
         if (getChildPid(&child)) |pid| {
-            writePidFile(allocator, final_data_dir, pid);
-            std.log.info("[LAUNCHER] Recorded PID {d} for {s} in {s}/cdp-sup.pid", .{ pid, b_conf.name, final_data_dir });
+            if (writePidFile(allocator, final_data_dir, pid)) {
+                std.log.info("[LAUNCHER] Recorded PID {d} for {s} in {s}/cdp-sup.pid", .{ pid, b_conf.name, final_data_dir });
+            } else {
+                std.log.warn("[LAUNCHER] Failed to write cdp-sup.pid for {s} (PID {d}) in {s}", .{ b_conf.name, pid, final_data_dir });
+            }
         }
 
         if (std.Thread.spawn(.{}, reapChildThread, .{child})) |reaper_thread| {
@@ -563,6 +600,7 @@ pub fn ensureRunning(
     }
 
     std.log.warn("[LAUNCHER] Timed out waiting for {s} to respond on port {d}", .{ b_conf.name, b_conf.target_port });
+    return error.BrowserStartTimeout;
 }
 
 /// Delete cdp-sup.pid only if it still names `pid`. A concurrent relaunch may have already
